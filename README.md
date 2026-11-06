@@ -6,6 +6,7 @@
 
 本地 Bridge · 标准 MCP · Content Script + CDP · 无需 Yunti 平台账号
 
+[![Source](https://img.shields.io/badge/source-1.1.0-2563eb)](package.json)
 [![Release](https://img.shields.io/github/v/release/BoCodeLab/yunti-browser-runtime)](https://github.com/BoCodeLab/yunti-browser-runtime/releases/latest)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22-339933?logo=node.js&logoColor=white)](package.json)
 [![MCP](https://img.shields.io/badge/MCP-79_tools-111111)](docs/TOOL_GUIDE.md)
@@ -27,31 +28,33 @@ Agent 可以读取页面、定位元素、填写表单、管理标签页，并�
 | 页面观察 | 可交互 DOM、轻量快照、完整快照、同源 iframe、开放 Shadow DOM |
 | 元素操作 | 点击、输入、选择、按键、滚动、拖拽、上传；使用最新观察中的 uid |
 | 浏览器管理 | 多浏览器与多 profile、标签页创建／切换／关闭、导航、设备仿真 |
+| 任务会话 | 独立窗口、标签归属、显式借用与归还；页面工具可按 `sessionId` 限定范围 |
+| 数据采集 | 长截图拼接、已加载表格／列表抽取、结构化行与 CSV |
+| 录制与交接 | 任务标签 WebM 录屏；真人示范的步骤、目标 DOM、截图与原始网络记录 |
+| 人机协作 | 检测人工输入后让路、请求人工帮助、确认后恢复任务 |
 | 结果验证 | 页面状态、截图、网络请求、控制台、性能 trace、下载记录 |
+| 超时诊断 | 按 `operationId` 关联观察阶段；CDP 按需采集、批量传输与丢弃计数 |
 | 动态页面恢复 | 保留节点身份、检查可操作性、恢复页面路由、处理睡眠标签页 |
 | 失败契约 | 明确错误码、共享重试预算；不确定的写操作要求先核对页面状态 |
 
 ## 当前版本与实测
 
-GitHub 最新发布版为 [v0.2.9](https://github.com/BoCodeLab/yunti-browser-runtime/releases/tag/v0.2.9)。
-当前源码版本为 **1.1.0**，提供 79 个工具（v0.2.9 发布版为 54 个），新增任务会话、表格抽取、长截图、录屏、真人示范录制，以及观察阶段诊断和 CDP 事件批量传输。
-升级扩展时请核对新增权限及 [真人示范录制的数据范围](docs/HUMAN_TRACE.md)。
+**`main` 当前源码版本为 1.1.0，提供 79 个 MCP 工具。** 下方安装、更新命令均使用 `main`。
+GitHub Release 仍为 [v0.2.9](https://github.com/BoCodeLab/yunti-browser-runtime/releases/tag/v0.2.9)；1.1.0 尚未创建对应 Release 或 tag。
+新增能力与升级说明见 [1.1.0 源码变更](docs/YUNTI_1_0_CHANGES.md)。
 
-以下是 2026-10-15 的 0.2.9 工作区独立 Chromium 耐久验收记录；1.1.0 的本次验证见[项目状态](docs/PROJECT_STATUS.md)：
+2026-11-06 对 1.1.0 源码完成以下验证：
 
 | 验收项 | 实测结果 |
 | --- | --- |
-| 连续运行 | 900.889 秒，708 个完整循环 |
-| 工具覆盖 | 54 / 54 |
-| 工具调用 | 18,902 / 18,902 成功 |
-| 写入验证 | 服务端接受 708 次，重复写入 0 次 |
-| 耗时 P50 / P95 / P99 / 最长 | 9 / 312 / 444 / 2,101 毫秒 |
-| 恢复验证 | 708 次过期路由恢复、237 次子标签页创建关闭、178 次 CDP 重连 |
-| 完整回归 | 305 通过、0 失败、0 跳过 |
+| 发布检查与完整回归 | 328 通过、0 失败、0 跳过 |
+| 真实浏览器验收 | 交互语义、UID 身份与扩展／Bridge 端到端冒烟通过 |
+| 独立观察诊断验收 | 4 项通过：阶段回传、12 秒超时定位、迟到结果保护、并发与用户隔离 |
+| 包内容检查 | npm 包 114 个文件、扩展 ZIP 26 个文件，必需模块齐全 |
 
-测试使用 Chromium 153.0.8010.12、临时 profile、独立 Bridge 和本地模拟页面。
-这些历史数据对应当时验证的源码，不代表 1.1.0 或所有网站的性能。
-通过标准和复现方式见[耐久测试](docs/SOAK_TEST.md)，记录见[项目状态](docs/PROJECT_STATUS.md)。
+测试使用 Node.js 24.16.0、隔离的无界面 Chromium 153.0.8010.12、临时 profile、独立 Bridge 和本地模拟页面。
+本次未重跑 15 分钟耐久测试，也未验收用户业务页；这些结果不代表所有网站的性能。
+详细记录及历史 0.2.9 耐久数据见[项目状态](docs/PROJECT_STATUS.md)，耐久测试标准与复现方式见[耐久测试](docs/SOAK_TEST.md)。
 
 ## 快速开始
 
@@ -62,15 +65,12 @@ GitHub 最新发布版为 [v0.2.9](https://github.com/BoCodeLab/yunti-browser-ru
 在你选择的固定目录执行：
 
 ```bash
-git clone https://github.com/BoCodeLab/yunti-browser-runtime.git
+git clone --branch main https://github.com/BoCodeLab/yunti-browser-runtime.git
 cd yunti-browser-runtime
-git checkout v0.2.9
 ```
 
-希望跟随开发版时可保留 `main`；发布 tag 提供固定版本。
-当前 1.1.0 源码位于 `main`，尚未创建对应的 GitHub Release；使用它时省略上面的 `git checkout v0.2.9`。
-没有 Git 也可以从 [Releases](https://github.com/BoCodeLab/yunti-browser-runtime/releases)
-下载对应版本的 `Source code (zip)`，解压到固定目录。
+上述命令获取 `main` 上的当前源码。需要旧正式发布版时，可另行检出对应的 Release tag。
+没有 Git 时，可下载 [main 源码 ZIP](https://github.com/BoCodeLab/yunti-browser-runtime/archive/refs/heads/main.zip)，解压到固定目录。
 
 运行时没有第三方运行依赖，日常使用可以跳过 `npm install`。
 开发和真实浏览器测试需要安装开发依赖，见[开发与验证](#开发与验证)。
@@ -101,7 +101,8 @@ MCP server 会自动启动本地 Bridge，通常无需另开 `bridge` 进程。
 3. 选择仓库中的 `extension` 目录，并确认浏览器列出的权限。
 
 扩展使用 `debugger` 执行自动化与 CDP，`webRequest` 采集网络诊断，
-`downloads` 读取下载记录。它不接管或重定向下载。完整权限见[安全说明](docs/SECURITY.md)。
+`downloads` 读取下载记录和保存录屏文件，`tabCapture` 与 `offscreen` 支持任务录屏及后台图像处理。
+下载查询工具不接管或重定向现有下载。完整声明见[扩展 manifest](extension/manifest.json)，数据边界见下方[安全与隐私](#安全与隐私)。
 
 ### 4. 验证连接
 
@@ -133,12 +134,14 @@ yunti_get_tool_usage_hints → yunti_list_browser_targets
 
 ```bash
 git fetch --tags origin
-git checkout v0.2.9
+git switch main
+git pull --ff-only origin main
 node scripts/install-skill.js --harness codex --force
 ```
 
-请先保留自己的本地改动。若已切换到发布 tag，处于 detached HEAD 是正常现象；
-后续更新检出新的 tag 即可。运行时目录被移动后，需要重新生成 MCP 配置。
+请先保留自己的本地改动；若当前停在旧 tag，上述命令会切回 `main`。
+快进失败时先核对本地提交和远程差异，不要强制覆盖。需要固定版本时按指定 tag 或提交检出。
+运行时目录被移动后，需要重新生成 MCP 配置。
 仅做日常更新无需重新安装开发依赖；要跑测试时按 lockfile 更新依赖。
 
 ## 交给 Agent 安装或更新
@@ -155,19 +158,21 @@ https://github.com/BoCodeLab/yunti-browser-runtime
 先判断本机是否已经安装，并检查 Node.js 22+ 与 Git。读取项目安装指南和 packaged skill。
 
 【首次安装】
-1. 选择固定的运行时目录，克隆仓库并检出 GitHub 最新正式发布 tag；不要把 main 当成稳定 tag。
-   没有 Git 时，使用对应 Release 的 Source code (zip)。不要把仓库放进临时目录。
+1. 选择固定的运行时目录，默认安装 main 上的当前源码（本说明对应 1.1.0）。
+   若我明确指定 tag 或提交，按指定版本安装，并区分源码版本与 GitHub Release。
+   没有 Git 时，下载相应分支或版本的源码 ZIP。不要把仓库放进临时目录。
 2. 日常运行不需要第三方依赖；只有开发和浏览器测试才安装开发依赖。
 3. 在仓库目录运行 node scripts/print-config.js --agent <名称> --human，
    将 MCP server 配置接入我当前使用的 Agent。
 4. 运行 node scripts/install-skill.js --harness <名称> 安装配套 skill。
    不支持的 Agent 用 --dest <技能目录>，或接入 SKILL.md 内容。已存在的目标先核对再覆盖。
 5. MCP server 会自动启动 Bridge。引导我在浏览器扩展管理页开启开发者模式，
-   加载仓库中的 extension 目录，并说明 debugger、webRequest、downloads 等权限用途。
+   加载仓库中的 extension 目录，并说明 debugger、webRequest、downloads、tabCapture、offscreen 等权限用途。
 
 【更新】
 1. 先运行 npm run doctor，记录包、Bridge、扩展、已安装 skill 的状态。
-2. 保存本地改动；Git 安装 fetch tags 后检出最新正式发布 tag，ZIP 安装覆盖到原目录。
+2. 保存本地改动；默认 fetch 后切回 main 并以 --ff-only 拉取，明确指定 tag 或提交时按指定版本更新。
+   ZIP 安装将选定版本覆盖到原目录。
    不要误加一层目录，MCP 配置引用的是原安装目录。
 3. 找出旧 Bridge 的 PID、完整命令行和安装目录；确认确属待更新的 Yunti 进程后再结束它。
    不要批量终止端口上的进程，也不要误停其他 Agent。
@@ -178,6 +183,7 @@ https://github.com/BoCodeLab/yunti-browser-runtime
 - 运行 npm run doctor，确认包／Bridge／扩展版本一致、controller 在线、skill 没有差异。
 - 先读取 yunti_get_tool_usage_hints，再列出 targets，选择页面做一次只读观察并验证内容。
 - 操作我的页面前说明可读取的数据、截图和原始 CDP 的敏感信息边界，以及当前 Agent 的模型／日志去向。
+- 真人示范录制需显式启动，会保存未脱敏的请求／响应、Cookie 和密码值；先确认录制范围，再开始录制。
 - 默认 Bridge 仅监听 127.0.0.1:48887，本地不需要 token；无需默认打开 popup 或刷新页面。
 - 页面异常时读取结构化 recoveryAction 与共享预算，先自动恢复；仍无法恢复再说明证据。
 - 最后报告实际生效版本、已验证项和待处理项；不要把文件更新成功当成运行时已生效。
@@ -218,6 +224,8 @@ Yunti 默认使用本机 Bridge，不依赖项目托管的云端中继或平台�
 | 网络与控制台诊断 | 使用脱敏规则过滤敏感字段与常见凭据；规则无法保证识别所有秘密 |
 | 截图 | 返回真实页面像素，可能包含账号、消息或其他敏感内容 |
 | 原始 CDP、脚本求值、trace | 可能返回未脱敏内容；按需使用，分享前检查，调试后清理缓冲 |
+| 真人示范录制 | 显式启动；可记录当前或全部 HTTP／HTTPS 标签的操作、DOM、截图，以及未脱敏请求／响应、Cookie 和密码值 |
+| 任务录屏 | 显式启动；通过 `tabCapture` 录制目标标签，保存为 WebM，最长 30 秒／20 MB |
 | 下载记录 | 包含本地文件路径与下载状态；来源 URL 去除查询串；不读取下载文件内容 |
 | 学习记忆 | 写入本机 Yunti 数据目录；不要主动保存凭据或个人敏感资料 |
 | 操作台账 | 默认关闭；`YUNTI_BROWSER_LEDGER=1` 启用后仅保存调用元数据、参数键名与指纹 |
@@ -227,6 +235,8 @@ Yunti 默认使用本机 Bridge，不依赖项目托管的云端中继或平台�
 - 扩展有广泛的 HTTP／HTTPS 页面访问权限；只从可信源码加载，也可在 popup 配置页面匹配范围。
 - 提交、删除、购买、发布、生产数据修改和敏感文件上传，应由 Agent 根据影响取得用户授权。
 - 本地凭据、日志、截图、浏览器 profile 和测试产物应保留在 Git 忽略的目录中。
+- 真人示范原始产物默认存于 `~/.yunti_agent/artifacts/traces/`；交给 Agent 读取也可能进入其模型上下文。
+  启动前核对范围与采集选项，分享前检查；详见[真人示范录制](docs/HUMAN_TRACE.md)。
 
 完整权限、脱敏范围和限制见[安全说明](docs/SECURITY.md)。
 
@@ -242,11 +252,13 @@ npx playwright-core install chromium
 ```powershell
 # PowerShell
 $env:YUNTI_E2E = "1"
+$env:YUNTI_E2E_HEADLESS = "1"
 ```
 
 ```bash
 # macOS / Linux
 export YUNTI_E2E=1
+export YUNTI_E2E_HEADLESS=1
 ```
 
 随后运行：
@@ -255,11 +267,12 @@ export YUNTI_E2E=1
 npm run test:interactions
 npm run test:e2e
 npm run release:check
-npm run test:soak
 ```
 
 `release:check` 包含全套 `npm test`、语法、版本、文档链接与打包检查。
 没有 `YUNTI_E2E=1` 时，`npm test` 会跳过真实浏览器文件；验收必须同时满足 **fail 0、skipped 0**。
+观察阶段与超时故障注入可单独运行 `node scripts/validate-diagnostics-browser.js`，配置见[诊断说明](docs/OBSERVE_TIMEOUT_DIAGNOSTICS.md)。
+另行运行 `npm run test:soak` 可做耐久验收。
 耐久测试使用独立的可见 Chromium 窗口，至少连续运行 15 分钟；要求全部工具覆盖、
 零失败、零重复写入、P95 ≤ 500 毫秒、单次最长 ≤ 10 秒。
 
