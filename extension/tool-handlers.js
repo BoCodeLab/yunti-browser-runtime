@@ -1,8 +1,18 @@
+import {
+  planScrollSegments,
+  computeOutputSize,
+  assertCaptureBudget,
+} from "./long-screenshot.js"
+import { tableToMatrix, tablesToCsv, summarizeTables } from "./table-extract.js"
+import { planRangePath, normalizeWheelDelta, normalizePoint } from "./input-primitives.js"
+
 // Tools the browser controller answers without a page. This set must stay in
 // step with BROWSER_CONTROLLER_TOOLS in mcp/bridge-hub.js: a browser-level tool
 // missing here is routed like a page tool, and then fails on whatever tab
 // happens to be active rather than doing its job. yunti_list_downloads is
 // browser-profile state and was missing here first.
+// Session lifecycle is browser-level: it creates or closes a window, so it must
+// never be routed to whatever tab happens to be active.
 const BROWSER_CONTROLLER_TOOLS = new Set([
   "yunti_list_browser_targets",
   "yunti_list_pages",
@@ -10,6 +20,41 @@ const BROWSER_CONTROLLER_TOOLS = new Set([
   "yunti_cdp_send_command",
   "yunti_new_page",
   "yunti_list_downloads",
+  "yunti_session_start",
+  "yunti_session_list",
+  "yunti_session_status",
+  "yunti_session_stop",
+  "yunti_borrow_tab",
+  "yunti_return_tab",
+  "yunti_request_help",
+  "yunti_session_resume",
+  "yunti_trace_start",
+  "yunti_trace_status",
+  "yunti_trace_stop",
+])
+
+// Writes that must yield when a person is actively using the same tab. Reads
+// are unaffected; the guard exists to stop the agent from fighting the user.
+const HUMAN_TAKEOVER_TOOLS = new Set([
+  "yunti_click",
+  "yunti_click_at",
+  "yunti_hover",
+  "yunti_fill",
+  "yunti_fill_form",
+  "yunti_select",
+  "yunti_type_text",
+  "yunti_press_key",
+  "yunti_scroll",
+  "yunti_drag",
+  "yunti_upload_file",
+  "yunti_navigate_page",
+  "yunti_evaluate_script",
+  "yunti_handle_dialog",
+  "yunti_range_select",
+  "yunti_wheel",
+  "yunti_focus",
+  "yunti_blur",
+  "yunti_step",
 ])
 
 export function createToolDispatcher({
@@ -17,6 +62,9 @@ export function createToolDispatcher({
   postBridge,
   ensureTabRegistered,
   cdp,
+  sessionManager = null,
+  videoRecorder = null,
+  humanTraceRecorder = null,
   getPlatformMatches = null,
   getCaptureDiagnostics = null,
 }) {
@@ -31,6 +79,69 @@ export function createToolDispatcher({
     startPerformanceTrace,
     stopPerformanceTrace,
   } = cdp
+
+  // Session tools are browser-level and must fail loudly if the runtime was
+  // built without the session store (for example an extension half-upgraded
+  // against a newer bridge) instead of silently degrading to page routing.
+  async function runSessionTool(operation, tool) {
+    if (!sessionManager) {
+      const error = new Error(`${tool}: session support is unavailable in this extension build; reload the Yunti extension from the current package directory.`)
+      error.code = "YUNTI_SESSION_UNAVAILABLE"
+      throw error
+    }
+    return operation()
+  }
+
+  async function runVideoTool(tabId, args = {}) {
+    if (!videoRecorder) {
+      const error = new Error("YUNTI_VIDEO_UNAVAILABLE: this extension build has no recorder. Reload the Yunti extension from the current package directory.")
+      error.code = "YUNTI_VIDEO_UNAVAILABLE"
+      throw error
+    }
+    const action = String(args.action || "start").toLowerCase()
+    if (action === "start") {
+      return videoRecorder.start({
+        tabId,
+        maxDurationMs: args.maxDurationMs,
+        filename: args.filename,
+      })
+    }
+    if (action === "stop") return videoRecorder.stop()
+    throw new Error("yunti_record_video action must be start or stop")
+  }
+
+  async function runTraceTool(operation, tool) {
+    if (!humanTraceRecorder) {
+      throw new Error(`${tool}: human trace recording is unavailable in this extension build; reload the Yunti extension.`)
+    }
+    return operation()
+  }
+
+  async function requestHelp(args = {}) {
+    const message = String(args.message || "Human help requested").slice(0, 500)
+    let badge = false
+    try {
+      await chrome.action?.setBadgeText?.({ text: "HELP" })
+      await chrome.action?.setBadgeBackgroundColor?.({ color: "#d97706" })
+      badge = true
+    } catch {}
+    return {
+      ok: true,
+      requested: true,
+      message,
+      badge,
+      nextStepHint:
+        "Complete the step in the page (login, verification, confirmation), then call yunti_session_resume and observe before continuing.",
+    }
+  }
+
+  async function resumeSession() {
+    sessionManager?.clearHumanInput?.()
+    try {
+      await chrome.action?.setBadgeText?.({ text: "" })
+    } catch {}
+    return { ok: true, resumed: true }
+  }
 
   async function executeToolRequest(tabId, session, event) {
     const transportSession = session
@@ -57,10 +168,53 @@ export function createToolDispatcher({
       return
     }
     try {
+      event.operationDiagnostics?.mark("route_start")
       const route = await resolveToolPageRoute(tabId, session, event)
       tabId = route.tabId
       session = route.session
       assertConcretePageRoute(tabId, session, event)
+      event.operationDiagnostics?.mark("route_ready")
+      // Opt-in session scoping: when the caller names a session, the target tab
+      // must be one that session created or explicitly borrowed. Calls without
+      // sessionId keep the legacy behaviour so existing scripts do not break.
+      if (
+        sessionManager &&
+        event.arguments?.sessionId &&
+        !BROWSER_CONTROLLER_TOOLS.has(event.tool)
+      ) {
+        sessionManager.validateSessionAccess({
+          sessionId: event.arguments.sessionId,
+          tabId,
+        })
+      }
+      if (sessionManager && HUMAN_TAKEOVER_TOOLS.has(event.tool)) {
+        const lastHumanInput = sessionManager.recentHumanInput(tabId)
+        if (lastHumanInput && Date.now() - lastHumanInput < 1500) {
+          const error = new Error(
+            "YUNTI_HUMAN_TAKEOVER: the person using this tab acted within the last 1.5s. Wait for them to finish, call yunti_session_resume, then observe before continuing."
+          )
+          error.code = "YUNTI_HUMAN_TAKEOVER"
+          error.structuredFailure = {
+            code: "YUNTI_HUMAN_TAKEOVER",
+            retryable: true,
+            retryBudget: 1,
+            recoveryAction: "wait_for_human_then_resume_and_observe",
+            resultUncertain: false,
+            recoverable: true,
+            recoveryHint: {
+              reason: "trusted-human-input",
+              nextAction: "yunti_session_resume",
+              recommendedTools: ["yunti_session_resume", "yunti_observe_page"],
+            },
+          }
+          throw error
+        }
+      }
+      if (sessionManager && HUMAN_TAKEOVER_TOOLS.has(event.tool)) {
+        // Mask the trusted DOM events this action is about to generate so it
+        // does not trip its own human-takeover guard.
+        sessionManager.markAgentInput?.(tabId, 10_000)
+      }
       if (event.arguments?.uid && event.arguments?.observationId && event.arguments.observationId !== pageUidStore.get(session.browserSessionId)?.observationId) {
         const error = new Error("YUNTI_OBSERVATION_STALE: observationId does not match the current page observation. Observe the explicitly selected page again.")
         error.code = "YUNTI_OBSERVATION_STALE"
@@ -70,6 +224,9 @@ export function createToolDispatcher({
       ok = false
       error = err instanceof Error ? err.message : String(err)
       failure = classifyExtensionFailure(error, err, event.tool, tabId)
+      if (event.operationDiagnostics) {
+        failure.diagnostics = { ...failure.diagnostics, ...event.operationDiagnostics.snapshot() }
+      }
       await postBridge("/extension/result", {
         browserSessionId: transportSession.browserSessionId,
         requestId: event.id,
@@ -151,6 +308,10 @@ export function createToolDispatcher({
         }
       } else if (event.tool === "yunti_cdp_send_command") {
         result = await sendCdpCommand(tabId, session, event.arguments || {})
+      } else if (event.tool === "yunti_enable_console_capture") {
+        await ensureCdpAttached(tabId, "1.3", { domains: ["Page", "Runtime", "Log"] })
+        const eventDelivery = await cdp.flushDiagnosticEvents()
+        result = { enabled: true, browserSessionId: session.browserSessionId, tabId, eventDelivery }
       } else if (event.tool === "yunti_list_browser_targets" || event.tool === "yunti_list_pages") {
         result = await listBrowserTargets(session)
       } else if (event.tool === "yunti_list_downloads") {
@@ -168,7 +329,7 @@ export function createToolDispatcher({
       } else if (event.tool === "yunti_take_snapshot") {
         result = await takeSnapshot(tabId, session, event.arguments || {})
       } else if (event.tool === "yunti_observe_page") {
-        result = await observePage(tabId, session, event.arguments || {})
+        result = await observePage(tabId, session, event.arguments || {}, event)
       } else if (event.tool === "yunti_find_elements") {
         result = await findElements(tabId, session, event.arguments || {})
       } else if (event.tool === "yunti_click") {
@@ -193,6 +354,91 @@ export function createToolDispatcher({
         result = await startPerformanceTrace(tabId, session, event.arguments || {})
       } else if (event.tool === "yunti_performance_stop_trace") {
         result = await stopPerformanceTrace(tabId, session)
+      } else if (event.tool === "yunti_session_start") {
+        result = await runSessionTool(
+          () =>
+            sessionManager.startSession({
+              name: event.arguments?.name,
+              url: event.arguments?.url,
+              active: event.arguments?.active,
+              incognito: event.arguments?.incognito,
+              userId: transportSession.userId,
+              displayName: transportSession.displayName,
+            }),
+          event.tool
+        )
+        if (result?.tabId) {
+          void ensureTabRegistered(result.tabId, {
+            tabId: result.tabId,
+            reason: "session_start",
+          }).catch(() => null)
+        }
+      } else if (event.tool === "yunti_session_list") {
+        result = await runSessionTool(async () => {
+          const sessions = await sessionManager.listSessions()
+          return { ok: true, sessions, count: sessions.length }
+        }, event.tool)
+      } else if (event.tool === "yunti_session_status") {
+        result = await runSessionTool(
+          () => sessionManager.sessionStatus({ sessionId: event.arguments?.sessionId }),
+          event.tool
+        )
+      } else if (event.tool === "yunti_session_stop") {
+        result = await runSessionTool(
+          () => sessionManager.stopSession({ sessionId: event.arguments?.sessionId }),
+          event.tool
+        )
+      } else if (event.tool === "yunti_borrow_tab") {
+        result = await runSessionTool(
+          () =>
+            sessionManager.borrowTab({
+              sessionId: event.arguments?.sessionId,
+              tabId: event.arguments?.tabId,
+              confirm: event.arguments?.confirm === true,
+              reason: event.arguments?.reason,
+            }),
+          event.tool
+        )
+      } else if (event.tool === "yunti_return_tab") {
+        result = await runSessionTool(
+          () =>
+            sessionManager.returnTab({
+              sessionId: event.arguments?.sessionId,
+              tabId: event.arguments?.tabId,
+            }),
+          event.tool
+        )
+      } else if (event.tool === "yunti_long_screenshot") {
+        result = await longScreenshot(tabId, session, event.arguments || {})
+      } else if (event.tool === "yunti_extract") {
+        result = await extractTables(tabId, session, event.arguments || {})
+      } else if (event.tool === "yunti_focus") {
+        result = await focusOrBlurElement(tabId, session, event.arguments || {}, "focus")
+      } else if (event.tool === "yunti_blur") {
+        result = await focusOrBlurElement(tabId, session, event.arguments || {}, "blur")
+      } else if (event.tool === "yunti_wheel") {
+        result = await wheelPage(tabId, session, event.arguments || {})
+      } else if (event.tool === "yunti_range_select") {
+        result = await rangeSelect(tabId, session, event.arguments || {})
+      } else if (event.tool === "yunti_save_observation") {
+        result = saveObservation(session, event.arguments || {})
+      } else if (event.tool === "yunti_step") {
+        result = await runStep(tabId, session, event.arguments || {})
+      } else if (event.tool === "yunti_request_help") {
+        result = await requestHelp(event.arguments || {})
+      } else if (event.tool === "yunti_session_resume") {
+        result = await resumeSession()
+      } else if (event.tool === "yunti_trace_start") {
+        result = await runTraceTool(
+          () => humanTraceRecorder.start(event.arguments || {}),
+          event.tool
+        )
+      } else if (event.tool === "yunti_trace_status") {
+        result = await runTraceTool(() => humanTraceRecorder.status(), event.tool)
+      } else if (event.tool === "yunti_trace_stop") {
+        result = await runTraceTool(() => humanTraceRecorder.stop(), event.tool)
+      } else if (event.tool === "yunti_record_video") {
+        result = await runVideoTool(tabId, event.arguments || {})
       } else if (event.tool === "yunti_new_page") {
         result = await newPage(session, event.arguments || {})
       } else if (event.tool === "yunti_close_page") {
@@ -226,9 +472,29 @@ export function createToolDispatcher({
       // Report it anyway: the caller still needs to know a modal appeared.
       dialogOpened = dialog || dialogOpenedDuringCall(pageOperation, tabId, startedAt)
     } catch (err) {
-      ok = false
-      error = err instanceof Error ? err.message : String(err)
-      failure = classifyExtensionFailure(error, err, event.tool, tabId)
+      const message = err instanceof Error ? err.message : String(err)
+      if (/Could not establish connection|Receiving end does not exist/i.test(message) && event.tool !== "yunti_wait_for") {
+        // The page session looked valid, but its content runtime was gone (a
+        // navigation or Memory Saver discard between routing and sending). The
+        // message was never delivered, so reinject once and retry the same call.
+        await ensureTabRegistered(tabId, { reason: "content_retry" }).catch(() => null)
+        try {
+          const dialog = await dispatchWithDialogWatch(dispatch, {
+            enabled: pageOperation,
+            tabId,
+            slowAfterMs: DIALOG_SLOW_AFTER_MS,
+          })
+          dialogOpened = dialog || dialogOpenedDuringCall(pageOperation, tabId, startedAt)
+        } catch (retryError) {
+          ok = false
+          error = retryError instanceof Error ? retryError.message : String(retryError)
+          failure = classifyExtensionFailure(error, retryError, event.tool, tabId)
+        }
+      } else {
+        ok = false
+        error = message
+        failure = classifyExtensionFailure(error, err, event.tool, tabId)
+      }
     }
 
     if (ok && dialogOpened) {
@@ -268,6 +534,12 @@ export function createToolDispatcher({
       result = attachCaptureMetadata(result, event)
     }
     if (event.signal?.aborted) return
+    if (event.operationDiagnostics) {
+      event.operationDiagnostics.mark("bridge_post_start")
+      const diagnostics = event.operationDiagnostics.snapshot()
+      if (ok && result && typeof result === "object") result = { ...result, diagnostics }
+      if (!ok) failure = { ...failure, diagnostics: { ...failure?.diagnostics, ...diagnostics } }
+    }
     await postBridge("/extension/result", {
       browserSessionId: transportSession.browserSessionId,
       requestId: event.id,
@@ -877,6 +1149,426 @@ export function createToolDispatcher({
     }
   }
   
+  async function stitchScreenshots(dataUrls, output, mimeType) {
+    if (typeof OffscreenCanvas !== "function" || typeof createImageBitmap !== "function") return {}
+    let canvas
+    try {
+      canvas = new OffscreenCanvas(output.width, output.height)
+    } catch {
+      return {}
+    }
+    const context = canvas.getContext("2d")
+    if (!context) return {}
+    let y = 0
+    try {
+      for (const base64 of dataUrls) {
+        const blob = await (await fetch(`data:${mimeType};base64,${base64}`)).blob()
+        const bitmap = await createImageBitmap(blob)
+        context.drawImage(bitmap, 0, y)
+        y += bitmap.height
+        bitmap.close?.()
+      }
+      const blob = await canvas.convertToBlob({ type: "image/png" })
+      const bytes = new Uint8Array(await blob.arrayBuffer())
+      let binary = ""
+      for (let index = 0; index < bytes.length; index += 0x8000) {
+        binary += String.fromCharCode(...bytes.subarray(index, index + 0x8000))
+      }
+      return { dataUrl: `data:image/png;base64,${btoa(binary)}`, bytes: blob.size }
+    } catch {
+      return {}
+    }
+  }
+
+  async function longScreenshot(tabId, session, args = {}) {
+    const format = String(args.format || "png").toLowerCase() === "jpeg" ? "jpeg" : "png"
+    const quality = format === "jpeg" ? clampQuality(args.quality) : undefined
+    await ensureCdpAttached(tabId, "1.3")
+    const metrics = await chromeDebuggerSendCommand({ tabId }, "Page.getLayoutMetrics", {})
+    const css = metrics?.cssContentSize || metrics?.contentSize || {}
+    const width = Math.max(1, Math.ceil(Number(args.width) || Number(css.width) || 1280))
+    const pageHeight = Math.max(1, Math.ceil(Number(args.height) || Number(css.height) || 720))
+    const viewportProbe = await chromeDebuggerSendCommand(
+      { tabId },
+      "Runtime.evaluate",
+      { expression: "({ w: innerWidth, h: innerHeight })", returnByValue: true }
+    )
+    const probe = viewportProbe?.result?.value || {}
+    const viewportHeight = Math.max(1, Math.min(pageHeight, Math.ceil(Number(probe.h) || 720)))
+    const plan = planScrollSegments({
+      pageHeight,
+      viewportHeight,
+      overlap: args.overlap,
+      maxSegments: args.maxSegments,
+    })
+    const output = computeOutputSize({ width, segments: plan.segments })
+    assertCaptureBudget({ width: output.width, height: output.height, deviceScaleFactor: 1 })
+
+    // Chrome can capture beyond the viewport in one clip. Prefer that fast path
+    // for pages that fit the pixel budget; only stitch when it is too large or
+    // the single capture is unavailable.
+    if (output.width * output.height <= 20_000_000) {
+      try {
+        const shot = await chromeDebuggerSendCommand(
+          { tabId },
+          "Page.captureScreenshot",
+          {
+            format,
+            ...(quality !== undefined ? { quality } : {}),
+            captureBeyondViewport: true,
+            clip: { x: 0, y: 0, width: output.width, height: output.height, scale: 1 },
+          },
+          { timeoutMs: 8000 }
+        )
+        if (shot?.data) {
+          return {
+            ok: true,
+            format,
+            width: output.width,
+            height: output.height,
+            segmentCount: 1,
+            overlap: 0,
+            truncated: false,
+            stitched: false,
+            method: "single-clip",
+            dataUrl: `data:image/${format};base64,${shot.data}`,
+            bytes: Math.floor(shot.data.length * 0.75),
+          }
+        }
+      } catch {
+        // Fall through to the segmented path.
+      }
+    }
+
+    const slices = []
+    for (const segment of plan.segments) {
+      const shot = await chromeDebuggerSendCommand({ tabId }, "Page.captureScreenshot", {
+        format,
+        ...(quality !== undefined ? { quality } : {}),
+        captureBeyondViewport: true,
+        clip: { x: 0, y: segment.offset, width: output.width, height: segment.height, scale: 1 },
+      })
+      if (!shot?.data) {
+        throw new Error(`Page.captureScreenshot returned no data for the segment at y=${segment.offset}`)
+      }
+      slices.push(shot.data)
+    }
+    const stitched = await stitchScreenshots(slices, output, `image/${format}`)
+    const single = slices.length === 1 ? `data:image/${format};base64,${slices[0]}` : ""
+    return {
+      ok: true,
+      format: stitched.dataUrl ? "png" : format,
+      width: output.width,
+      height: output.height,
+      segmentCount: plan.segments.length,
+      overlap: plan.overlap,
+      truncated: plan.truncated,
+      stitched: Boolean(stitched.dataUrl),
+      dataUrl: stitched.dataUrl || single,
+      bytes: stitched.bytes || 0,
+      ...(stitched.dataUrl
+        ? {}
+        : {
+            segments: slices.length,
+            nextStepHint:
+              "OffscreenCanvas stitching is unavailable in this browser build. Capture viewport slices with yunti_take_screenshot or reduce the page height.",
+          }),
+    }
+  }
+
+  async function extractTables(tabId, session, args = {}) {
+    const kind = String(args.kind || "tables").toLowerCase()
+    if (!["tables", "lists", "auto"].includes(kind)) {
+      throw new Error("kind must be tables, lists or auto")
+    }
+    const selector = String(args.selector || "").trim()
+    const maxTables = Math.max(1, Math.min(50, Number(args.maxTables) || 20))
+    const maxRows = Math.max(1, Math.min(2000, Number(args.maxRows) || 500))
+    let injection
+    try {
+      const results = await chrome.scripting.executeScript({
+        target: { tabId },
+        func: collectPageExtracts,
+        args: [{ selector, maxTables, maxRows, kind }],
+      })
+      injection = results?.[0]?.result || null
+    } catch (error) {
+      throw new Error(`Could not read tables from this tab: ${error?.message || String(error)}`)
+    }
+    if (!injection?.ok) {
+      throw new Error(`Table extraction failed: ${injection?.error || "the page returned no result"}`)
+    }
+    const tables = []
+    if (kind !== "lists") {
+      for (const raw of injection.tables || []) {
+        const matrix = tableToMatrix(raw)
+        if (matrix.columnCount > 0) tables.push(matrix)
+      }
+    }
+    if (kind !== "tables") {
+      for (const list of injection.lists || []) {
+        const rows = (list.items || []).map((text) => [String(text || "")])
+        if (rows.length) {
+          tables.push({
+            title: list.title || "",
+            columns: ["item"],
+            rows,
+            rowCount: rows.length,
+            columnCount: 1,
+            mergedCells: 0,
+            source: list.source || null,
+          })
+        }
+      }
+    }
+    const csv = tablesToCsv(tables)
+    const cappedCsv = csv.length > 200_000 ? `${csv.slice(0, 200_000)}\n...[truncated]` : csv
+    return {
+      ok: true,
+      kind,
+      tables,
+      csv: cappedCsv,
+      csvTruncated: csv.length > 200_000,
+      summary: summarizeTables(tables),
+      source: injection.source || { url: "", frameId: 0 },
+      truncated: Boolean(injection.truncated),
+    }
+  }
+
+  async function resolvePointForSelector(tabId, selector) {
+    const expression = `(() => {
+      const el = document.querySelector(${JSON.stringify(String(selector || ""))});
+      if (!el) return null;
+      el.scrollIntoView({ block: "center", inline: "center" });
+      const rect = el.getBoundingClientRect();
+      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+    })()`
+    const response = await chromeDebuggerSendCommand(
+      { tabId },
+      "Runtime.evaluate",
+      { expression, returnByValue: true }
+    )
+    return response?.result?.value || null
+  }
+
+  // CDP Input events are only acknowledged for the active tab in its window.
+  // A background session tab must be activated first or the command hangs until
+  // the 10s CDP timeout.
+  async function ensureInputTabActive(tabId) {
+    try {
+      const tab = await chrome.tabs.get(tabId)
+      if (tab && tab.active === false) {
+        await chrome.tabs.update(tabId, { active: true })
+      }
+    } catch {
+      // If the tab vanished, the following dispatch reports the real failure.
+    }
+  }
+
+  async function focusOrBlurElement(tabId, session, args = {}, mode = "focus") {    const selector = String(args.selector || "").trim()
+    if (!selector) throw new Error(`yunti_${mode} requires a selector`)
+    await ensureCdpAttached(tabId, "1.3")
+    const expression = `(() => {
+      const el = document.querySelector(${JSON.stringify(selector)});
+      if (!el) return { ok: false, reason: "selector_not_found" };
+      el.${mode === "blur" ? "blur" : "focus"}();
+      return { ok: true, active: document.activeElement === el };
+    })()`
+    const response = await chromeDebuggerSendCommand(
+      { tabId },
+      "Runtime.evaluate",
+      { expression, returnByValue: true }
+    )
+    const value = response?.result?.value || { ok: false }
+    if (!value.ok) {
+      throw new Error(`yunti_${mode}: ${value.reason || "element not found"}`)
+    }
+    return { ok: true, action: mode, selector, active: Boolean(value.active), browserSessionId: session.browserSessionId }
+  }
+
+  async function wheelPage(tabId, session, args = {}) {
+    const delta = normalizeWheelDelta(args)
+    if (!delta.deltaX && !delta.deltaY) throw new Error("yunti_wheel requires deltaX or deltaY")
+    await ensureCdpAttached(tabId, "1.3")
+    await ensureInputTabActive(tabId)
+    let point = null
+    if (args.x !== undefined || args.y !== undefined) {
+      point = normalizePoint({ x: args.x, y: args.y })
+    } else if (args.selector) {
+      point = await resolvePointForSelector(tabId, args.selector)
+    }
+    if (!point) {
+      const probe = await chromeDebuggerSendCommand(
+        { tabId },
+        "Runtime.evaluate",
+        { expression: "({ x: innerWidth / 2, y: innerHeight / 2 })", returnByValue: true }
+      )
+      point = probe?.result?.value || { x: 100, y: 100 }
+    }
+    try {
+      await chromeDebuggerSendCommand(
+        { tabId },
+        "Input.dispatchMouseEvent",
+        {
+          type: "mouseWheel",
+          x: point.x,
+          y: point.y,
+          deltaX: delta.deltaX,
+          deltaY: delta.deltaY,
+        },
+        { timeoutMs: 3000 }
+      )
+      return { ok: true, scrolled: true, ...point, ...delta, method: "cdp", browserSessionId: session.browserSessionId }
+    } catch (error) {
+      if (!/did not answer|YUNTI_CDP_TIMEOUT/i.test(String(error?.message || ""))) throw error
+      // Background windows can leave native wheel events unacknowledged. A
+      // programmatic scroll is untrusted but reliable for page/container scroll,
+      // so fall back instead of failing the call.
+      const fallback = await scrollByJs(tabId, { ...delta, point, selector: String(args.selector || "") })
+      return {
+        ok: true,
+        scrolled: true,
+        ...point,
+        ...delta,
+        method: "js-fallback",
+        target: fallback?.target || "",
+        scrollTop: fallback?.scrollTop,
+        browserSessionId: session.browserSessionId,
+      }
+    }
+  }
+
+  async function scrollByJs(tabId, { deltaX = 0, deltaY = 0, point = {}, selector = "" } = {}) {
+    const expression = `(() => {
+      const dx = ${Number(deltaX) || 0}, dy = ${Number(deltaY) || 0};
+      const sel = ${JSON.stringify(String(selector || ""))};
+      let target = sel ? document.querySelector(sel) : document.elementFromPoint(${Number(point.x) || 0}, ${Number(point.y) || 0});
+      while (target && target !== document.documentElement && target !== document.body) {
+        const style = getComputedStyle(target);
+        const scrollableY = /(auto|scroll)/.test(style.overflowY) && target.scrollHeight > target.clientHeight;
+        const scrollableX = /(auto|scroll)/.test(style.overflowX) && target.scrollWidth > target.clientWidth;
+        if (scrollableY || scrollableX) break;
+        target = target.parentElement;
+      }
+      if (target && typeof target.scrollBy === "function") {
+        target.scrollBy({ left: dx, top: dy, behavior: "instant" });
+      } else {
+        window.scrollBy(dx, dy);
+      }
+      return { target: target ? target.tagName || "element" : "window", scrollTop: Math.round(window.scrollY) };
+    })()`
+    const response = await chromeDebuggerSendCommand(
+      { tabId },
+      "Runtime.evaluate",
+      { expression, returnByValue: true }
+    )
+    return response?.result?.value || {}
+  }
+
+  async function rangeSelect(tabId, session, args = {}) {
+    await ensureCdpAttached(tabId, "1.3")
+    await ensureInputTabActive(tabId)
+    let from = null
+    let to = null
+    if (args.fromSelector || args.toSelector) {
+      from = args.fromSelector ? await resolvePointForSelector(tabId, args.fromSelector) : null
+      to = args.toSelector ? await resolvePointForSelector(tabId, args.toSelector) : null
+    } else {
+      from = normalizePoint({ x: args.fromX, y: args.fromY })
+      to = normalizePoint({ x: args.toX, y: args.toY })
+    }
+    if (!from || !to) throw new Error("yunti_range_select requires from/to selectors or coordinates")
+    const steps = Math.max(1, Math.min(50, Number(args.steps) || 10))
+    await chromeDebuggerSendCommand({ tabId }, "Input.dispatchMouseEvent", {
+      type: "mousePressed", button: "left", buttons: 1, clickCount: 1, x: from.x, y: from.y,
+    })
+    for (const point of planRangePath({ from, to, steps })) {
+      await chromeDebuggerSendCommand({ tabId }, "Input.dispatchMouseEvent", {
+        type: "mouseMoved", button: "left", buttons: 1, x: point.x, y: point.y,
+      })
+    }
+    await chromeDebuggerSendCommand({ tabId }, "Input.dispatchMouseEvent", {
+      type: "mouseReleased", button: "left", buttons: 0, clickCount: 1, x: to.x, y: to.y,
+    })
+    return { ok: true, selected: true, from, to, steps, browserSessionId: session.browserSessionId }
+  }
+
+  function saveObservation(session, args = {}) {
+    const state = pageUidStore.get(session.browserSessionId)
+    if (!state) {
+      throw new Error("yunti_save_observation: observe the page first so there is an observation to save")
+    }
+    const observationId = String(args.observationId || state.observationId || `obs-${Date.now()}`)
+    const saved = {
+      observationId,
+      sourceObservationId: state.observationId,
+      uidCount: Object.keys(state.uidMap || {}).length,
+      source: state.source || "",
+      browserSessionId: session.browserSessionId,
+      savedAt: new Date().toISOString(),
+    }
+    observationArchive.set(observationId, { ...saved, uidMap: state.uidMap })
+    while (observationArchive.size > MAX_ARCHIVED_OBSERVATIONS) {
+      observationArchive.delete(observationArchive.keys().next().value)
+    }
+    return {
+      ok: true,
+      saved: true,
+      ...saved,
+      nextStepHint: "Run one action against this snapshot with yunti_step({ observationId, tool, arguments }).",
+    }
+  }
+
+  async function runStep(tabId, session, args = {}) {
+    const observationId = String(args.observationId || "").trim()
+    const tool = String(args.tool || "").trim()
+    const stepArgs = args.arguments && typeof args.arguments === "object" ? { ...args.arguments } : {}
+    if (!observationId) throw new Error("yunti_step requires observationId from yunti_save_observation or yunti_observe_page")
+    if (!STEP_TOOLS.has(tool)) {
+      throw new Error(`yunti_step does not support ${tool || "(missing tool)"}; supported: ${[...STEP_TOOLS].join(", ")}`)
+    }
+    const saved = observationArchive.get(observationId)
+    const current = pageUidStore.get(session.browserSessionId)
+    if (!saved) {
+      const error = new Error(`YUNTI_OBSERVATION_UNKNOWN: ${observationId} is not a saved observation. Save one with yunti_save_observation first.`)
+      error.code = "YUNTI_OBSERVATION_UNKNOWN"
+      throw error
+    }
+    if (!current || current.observationId !== saved.sourceObservationId) {
+      const error = new Error("YUNTI_OBSERVATION_STALE: the page changed since this observation was saved. Observe again before stepping.")
+      error.code = "YUNTI_OBSERVATION_STALE"
+      throw error
+    }
+    const routedArgs = { ...stepArgs, observationId: saved.sourceObservationId }
+    let result
+    if (tool === "yunti_click") result = await clickByUid(tabId, session, routedArgs)
+    else if (tool === "yunti_hover") result = await hoverByUid(tabId, session, routedArgs)
+    else if (tool === "yunti_fill") result = await fillByUid(tabId, session, routedArgs)
+    else if (tool === "yunti_select") result = await selectElement(tabId, session, routedArgs)
+    else if (tool === "yunti_press_key") result = await pressKeyByUid(tabId, session, routedArgs)
+    else if (tool === "yunti_type_text") result = await typeTextByUid(tabId, session, routedArgs)
+    else result = await scrollPage(tabId, session, routedArgs)
+    return { ...(result && typeof result === "object" ? result : { result }), step: true, savedObservationId: observationId }
+  }
+
+  async function probeElementState(tabId, selector) {
+    const expression = `(() => {
+      const el = document.querySelector(${JSON.stringify(String(selector || ""))});
+      if (!el) return { attached: false, visible: false };
+      const style = getComputedStyle(el);
+      const rect = el.getBoundingClientRect();
+      const visible = style.visibility !== "hidden" && style.display !== "none" &&
+        rect.width > 0 && rect.height > 0 && el.getClientRects().length > 0;
+      return { attached: true, visible };
+    })()`
+    const response = await chromeDebuggerSendCommand(
+      { tabId },
+      "Runtime.evaluate",
+      { expression, returnByValue: true }
+    )
+    return response?.result?.value || { attached: false, visible: false }
+  }
+
   async function takeScreenshot(tabId, session, args = {}) {
     const format = String(args.format || "png").trim() === "jpeg" ? "jpeg" : "png"
     const quality = format === "jpeg" ? clampQuality(args.quality) : undefined
@@ -1019,14 +1711,45 @@ export function createToolDispatcher({
       ? Math.min(Math.floor(Number(args.maxLength)), 100000)
       : 10000
   
-    await ensureCdpAttached(tabId, "1.3")
-  
-    const result = await chromeDebuggerSendCommand(
-      { tabId },
-      "Runtime.evaluate",
-      { expression, returnByValue: true, awaitPromise, ...(args.timeoutMs !== undefined ? { timeout: args.timeoutMs } : {}) },
-      args.timeoutMs !== undefined ? { timeoutMs: Number(args.timeoutMs) + 1000 } : undefined
-    )
+    const operationTimeoutMs = Math.max(250, Number.isFinite(Number(args.timeoutMs)) && Number(args.timeoutMs) > 0
+      ? Number(args.timeoutMs)
+      : 10_000)
+    const deadlineAt = Date.now() + operationTimeoutMs
+    const startedAt = Date.now()
+    const cdpTimingsMs = { attach: 0, pageEnable: 0, runtimeEnable: 0, logEnable: 0, evaluate: 0, total: 0 }
+    let result
+    try {
+      const attach = await ensureCdpAttached(tabId, "1.3", { domains: ["Page"], deadlineAt })
+      cdpTimingsMs.attach = attach.timingsMs?.attach || 0
+      cdpTimingsMs.pageEnable = attach.timingsMs?.domains?.Page || 0
+      const remainingMs = deadlineAt - Date.now()
+      if (remainingMs < 250) {
+        const error = new Error(`YUNTI_CDP_TIMEOUT Runtime.evaluate exceeded the CDP operation deadline on tab ${tabId}. retryable=false retryBudget=0 recoveryAction=verify_state_before_retry`)
+        error.code = "YUNTI_CDP_TIMEOUT"
+        error.structuredFailure = {
+          code: error.code, retryable: false, retryBudget: 0, resultUncertain: true,
+          recoveryAction: "verify_state_before_retry",
+          diagnostics: { phase: "evaluate", method: "Runtime.evaluate", tabId, effectiveTimeoutMs: operationTimeoutMs },
+        }
+        throw error
+      }
+      const evaluateStartedAt = Date.now()
+      result = await chromeDebuggerSendCommand(
+        { tabId },
+        "Runtime.evaluate",
+        { expression, returnByValue: true, awaitPromise, timeout: remainingMs },
+        { timeoutMs: remainingMs }
+      )
+      cdpTimingsMs.evaluate = Date.now() - evaluateStartedAt
+      cdpTimingsMs.total = Date.now() - startedAt
+    } catch (error) {
+      cdpTimingsMs.total = Date.now() - startedAt
+      error.diagnostics = { ...error.diagnostics, cdpTimingsMs }
+      if (error.structuredFailure) {
+        error.structuredFailure.diagnostics = { ...error.structuredFailure.diagnostics, cdpTimingsMs }
+      }
+      throw error
+    }
   
     if (result?.exceptionDetails) {
       const detail = result.exceptionDetails
@@ -1045,6 +1768,7 @@ export function createToolDispatcher({
         lineNumber: detail.lineNumber,
         columnNumber: detail.columnNumber,
         truncated: rawDescription.length > 4000,
+        cdpTimingsMs,
       }
       error.structuredFailure = {
         code: error.code, retryable: false, retryBudget: 0,
@@ -1063,6 +1787,7 @@ export function createToolDispatcher({
     return {
       ...serialized,
       type,
+      cdpDiagnostics: { timingsMs: cdpTimingsMs },
       ...(promisePending ? {
         promisePending: true,
         dataCompleteness: "pending",
@@ -1113,6 +1838,19 @@ export function createToolDispatcher({
   
   // Latest page uid state from yunti_observe_page or yunti_take_snapshot.
   const pageUidStore = new Map()
+  // Saved observations are an explicit snapshot the caller can run one action
+  // against later. They are bounded and never survive an observation mismatch.
+  const observationArchive = new Map()
+  const MAX_ARCHIVED_OBSERVATIONS = 10
+  const STEP_TOOLS = new Set([
+    "yunti_click",
+    "yunti_hover",
+    "yunti_fill",
+    "yunti_select",
+    "yunti_press_key",
+    "yunti_type_text",
+    "yunti_scroll",
+  ])
   let snapshotGeneration = 0
   
   async function takeSnapshot(tabId, session, args = {}) {
@@ -1230,12 +1968,14 @@ export function createToolDispatcher({
     }
   }
 
-  async function observePage(tabId, session, args = {}) {
+  async function observePage(tabId, session, args = {}, event = {}) {
+    event.operationDiagnostics?.mark("message_sent")
     const observation = await chrome.tabs.sendMessage(tabId, {
       type: "yunti_execute_tool",
       tool: "yunti_observe_page",
-      arguments: args,
-    })
+      arguments: { ...args, ...(event.operationDiagnostics ? { _yuntiDiagnostics: { operationId: event.id } } : {}) },
+    }, { frameId: 0 })
+    event.operationDiagnostics?.mark("message_replied")
     if (observation?.responseMode !== "delta" && Array.isArray(observation?.elements)) {
       storePageUidMap(session, "observe", [
         ...observation.elements,
@@ -2590,9 +3330,61 @@ export function createToolDispatcher({
     const urlContains = String(args.urlContains || "").trim()
   
     if (!text && !selector && !urlContains) {
-      throw new Error("At least one of text, selector, or urlContains is required")
+      throw new Error("At least one of text, selector, urlContains, or state is required")
     }
-  
+
+    // Explicit element-state waits cover the common "wait until the spinner is
+    // gone / the row is attached" cases without requiring a text change.
+    const state = String(args.state || "").trim().toLowerCase()
+    if (state) {
+      if (!selector) throw new Error("state waits require a selector")
+      if (!["visible", "hidden", "attached", "detached"].includes(state)) {
+        throw new Error("state must be visible, hidden, attached, or detached")
+      }
+      const stateStartedAt = Date.now()
+      const stateDeadlineAt = stateStartedAt + timeoutMs
+      while (Date.now() < stateDeadlineAt) {
+        const probe = await probeElementState(tabId, selector)
+        const matched =
+          state === "visible"
+            ? probe.visible
+            : state === "hidden"
+              ? !probe.attached || !probe.visible
+              : state === "attached"
+                ? probe.attached
+                : !probe.attached
+        if (matched) {
+          return {
+            found: true,
+            condition: `state:${state}`,
+            state,
+            selector,
+            waitedMs: Date.now() - stateStartedAt,
+            browserSessionId: session.browserSessionId,
+            probe,
+          }
+        }
+        await delayCdp(150)
+      }
+      return {
+        found: false,
+        ok: false,
+        code: "WAIT_TIMEOUT",
+        retryable: false,
+        recoverable: true,
+        state,
+        selector,
+        timeoutMs,
+        waitedMs: Date.now() - stateStartedAt,
+        browserSessionId: session.browserSessionId,
+        recoveryHint: {
+          reason: "element-state-not-met",
+          nextAction: "observe-again",
+          recommendedTools: ["yunti_observe_page"],
+        },
+      }
+    }
+
     const startTime = Date.now()
     const deadlineAt = startTime + timeoutMs
     const waiters = []
@@ -2971,13 +3763,41 @@ export function createToolDispatcher({
     }
     const deadline = Date.now() + 10_000
     let tab = null
+    let lastInjectAt = 0
+    let lastInjection = null
     while (Date.now() < deadline) {
+      // A page is usable as soon as its content runtime registers; a slow
+      // subresource must not turn new_page into a 10s timeout.
+      const registered = sessionsByTab.get(tabId)
+      if (registered?.pageHandleId) {
+        return { ok: true, session: registered, reason: "content_registered" }
+      }
+      // Chrome can be slow to auto-inject on a background tab. Inject on demand
+      // after a short grace period instead of waiting out the whole deadline.
+      if (Date.now() - lastInjectAt > 1200) {
+        lastInjectAt = Date.now()
+        lastInjection = await ensureTabRegistered(tabId, { reason: "new_page_wait" }).catch(() => null)
+        const injected = sessionsByTab.get(tabId)
+        if (injected?.pageHandleId) {
+          return { ok: true, session: injected, reason: "content_injected" }
+        }
+      }
       tab = await chrome.tabs.get(tabId).catch(() => null)
       if (tab?.status === "complete") break
       await delayCdp(50)
     }
     if (!tab || tab.status !== "complete") {
       return { ok: false, reason: "tab_load_timeout", error: "The new tab did not finish loading within 10 seconds." }
+    }
+    // Reuse the injection already attempted above so the page is not probed
+    // twice for a single new_page call.
+    if (lastInjection) {
+      return {
+        ...lastInjection,
+        ok: true,
+        session: sessionsByTab.get(tabId) || lastInjection.session || null,
+        reason: lastInjection.reason || "content_injected",
+      }
     }
     return ensureTabRegistered(tabId, {
       tab,
@@ -3286,4 +4106,70 @@ export function createToolDispatcher({
   }
 
   return { executeToolRequest }
+}
+
+// Injected into the page by yunti_extract. It must stay self-contained: the
+// function is serialized and run in the page's main world, so it cannot close
+// over extension state. It only reads DOM facts; normalization happens in the
+// service worker.
+function collectPageExtracts(options = {}) {
+  const { selector = "", maxTables = 20, maxRows = 500, kind = "tables" } = options || {}
+  const source = { url: location.href, title: document.title, frameId: 0 }
+  try {
+    const tables = []
+    const lists = []
+    let truncated = false
+    if (kind !== "lists") {
+      const nodes = selector ? [...document.querySelectorAll(selector)] : [...document.querySelectorAll("table")]
+      for (const node of nodes) {
+        if (node.tagName !== "TABLE") continue
+        if (tables.length >= maxTables) {
+          truncated = true
+          break
+        }
+        const headerRowNodes = [...node.querySelectorAll("thead tr")]
+        const allRowNodes = [...node.querySelectorAll("tr")]
+        const bodyRowNodes = allRowNodes.filter((row) => !headerRowNodes.includes(row))
+        let mergedCells = 0
+        const toCells = (row) =>
+          [...row.querySelectorAll("th,td")].map((cell) => {
+            const rowSpan = Number(cell.getAttribute("rowspan")) || 1
+            const colSpan = Number(cell.getAttribute("colspan")) || 1
+            if (rowSpan > 1 || colSpan > 1) mergedCells += 1
+            return { text: cell.innerText || cell.textContent || "", rowSpan, colSpan }
+          })
+        const headerRows = headerRowNodes.slice(0, 3).map(toCells)
+        const rows = bodyRowNodes.slice(0, maxRows).map(toCells)
+        if (bodyRowNodes.length > maxRows) truncated = true
+        tables.push({
+          title: node.caption?.innerText || node.getAttribute("aria-label") || "",
+          headerRows,
+          rows,
+          mergedCells,
+          source,
+        })
+      }
+    }
+    if (kind !== "tables") {
+      const nodes = selector ? [...document.querySelectorAll(selector)] : [...document.querySelectorAll("ul,ol")]
+      for (const node of nodes) {
+        if (node.tagName !== "UL" && node.tagName !== "OL") continue
+        if (lists.length >= maxTables) {
+          truncated = true
+          break
+        }
+        const items = [...node.querySelectorAll(":scope > li")]
+          .slice(0, maxRows)
+          .map((item) => item.innerText || item.textContent || "")
+        lists.push({
+          title: node.getAttribute("aria-label") || node.previousElementSibling?.innerText || "",
+          items,
+          source,
+        })
+      }
+    }
+    return { ok: true, tables, lists, truncated, source }
+  } catch (error) {
+    return { ok: false, error: error?.message || String(error) }
+  }
 }

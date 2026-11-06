@@ -296,7 +296,9 @@ test("browser interaction semantics", { skip: runE2e ? false : "set YUNTI_E2E=1 
       // "cannot resolve targetId to tab".
       await callTool("yunti_evaluate_script", {
         browserSessionId: session,
-        expression: "(() => { const blob = new Blob(['self.onmessage = (e) => self.postMessage(e.data * 2)'], { type: 'text/javascript' }); window.__probeWorker = new Worker(URL.createObjectURL(blob)); window.__probeWorker.postMessage(21); return 'started' })()",
+        expression: "new Promise((resolve) => { const blob = new Blob(['self.onmessage = (e) => self.postMessage(e.data * 2)'], { type: 'text/javascript' }); window.__probeWorker = new Worker(URL.createObjectURL(blob)); window.__probeWorker.onmessage = () => resolve('started'); window.__probeWorker.postMessage(21) })",
+        awaitPromise: true,
+        timeoutMs: 3000,
       })
 
       const listed = await callTool("yunti_cdp_send_command", {
@@ -335,7 +337,7 @@ test("browser interaction semantics", { skip: runE2e ? false : "set YUNTI_E2E=1 
       assert.equal(evaluated.result?.result?.value, "reachable:function")
 
       // The worker still runs after the attach, so it was not disturbed. Post
-      // again here: the first reply was delivered before any handler existed.
+      // again here after replacing the startup readiness handler.
       const answer = await callTool("yunti_evaluate_script", {
         browserSessionId: session,
         expression: "new Promise((resolve) => { window.__probeWorker.onmessage = (e) => resolve(e.data); window.__probeWorker.postMessage(21) })",

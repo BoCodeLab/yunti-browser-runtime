@@ -3,6 +3,98 @@
 // attach bookkeeping is dropped so the next call re-attaches instead of talking
 // to a dead debugger session.
 const DEFAULT_CDP_COMMAND_TIMEOUT_MS = 10_000
+const CDP_EVENT_BATCH_SIZE = 50
+const CDP_EVENT_QUEUE_LIMIT = 2_000
+const CDP_EVENT_FLUSH_INTERVAL_MS = 25
+
+export function createDiagnosticEventBatcher({ postBatch, batchSize = CDP_EVENT_BATCH_SIZE, queueLimit = CDP_EVENT_QUEUE_LIMIT, maxEventBytes = 16_384, flushIntervalMs = CDP_EVENT_FLUSH_INTERVAL_MS }) {
+  const queue = []
+  let droppedEvents = new Map()
+  let timer = null
+  let inFlight = null
+  let batchSequence = 0
+
+  function schedule() {
+    if (timer || inFlight || (!queue.length && !droppedEvents.size)) return
+    timer = setTimeout(() => {
+      timer = null
+      void flush()
+    }, flushIntervalMs)
+    timer.unref?.()
+  }
+
+  async function flush() {
+    if (timer) {
+      clearTimeout(timer)
+      timer = null
+    }
+    if (inFlight) {
+      await inFlight
+      return
+    }
+    if (!queue.length && !droppedEvents.size) return
+
+    const events = queue.splice(0, batchSize)
+    const dropped = droppedEvents
+    droppedEvents = new Map()
+    let delivered = true
+    const batchId = globalThis.crypto?.randomUUID?.() || `${Date.now().toString(36)}-${(++batchSequence).toString(36)}-${Math.random().toString(36).slice(2)}`
+    inFlight = Promise.resolve().then(() => postBatch({ batchId, events, droppedBySession: Object.fromEntries(dropped) }))
+      .catch(() => {
+        delivered = false
+        for (const [sessionId, count] of dropped) addDropped(sessionId, count)
+        for (const event of events) addDropped(event?.cdpEvent?.browserSessionId, 1)
+      })
+    await inFlight
+    inFlight = null
+    if (queue.length || (delivered && droppedEvents.size)) schedule()
+    return delivered
+  }
+
+  function addDropped(sessionId, count = 1) {
+    if (!sessionId || !count) return
+    droppedEvents.set(sessionId, (droppedEvents.get(sessionId) || 0) + count)
+  }
+
+  function enqueue(event) {
+    let bytes = new TextEncoder().encode(JSON.stringify(event)).byteLength
+    if (bytes > maxEventBytes && event?.cdpEvent) {
+      const bounded = {
+        ...event,
+        cdpEvent: {
+          ...event.cdpEvent,
+          params: { truncated: true, payloadBytes: bytes },
+        },
+      }
+      bytes = new TextEncoder().encode(JSON.stringify(bounded)).byteLength
+      if (bytes <= maxEventBytes) event = bounded
+    }
+    if (bytes > maxEventBytes) {
+      addDropped(event?.cdpEvent?.browserSessionId, 1)
+      schedule()
+      return
+    }
+    if (queue.length >= queueLimit) {
+      const removed = queue.shift()
+      addDropped(removed?.cdpEvent?.browserSessionId, 1)
+    }
+    queue.push(event)
+    if (queue.length >= batchSize) void flush()
+    else schedule()
+  }
+
+  async function drain(maxBatches = 100) {
+    let batches = 0
+    while ((queue.length || droppedEvents.size || inFlight) && batches < maxBatches) {
+      const delivered = await flush()
+      batches += 1
+      if (delivered === false) break
+    }
+    return { queuedEvents: queue.length, droppedEvents: [...droppedEvents.values()].reduce((sum, value) => sum + value, 0) }
+  }
+
+  return { enqueue, flush, drain, stats: () => ({ queuedEvents: queue.length, droppedEvents: [...droppedEvents.values()].reduce((sum, value) => sum + value, 0) }) }
+}
 
 export function createCdpController({
   sessionsByTab,
@@ -30,6 +122,54 @@ export function createCdpController({
   // still report "a dialog opened while I was running" even when the browser
   // auto-dismissed it in a few milliseconds (headless/background tabs do this).
   const dialogActivityByTab = new Map()
+  let supportsEventBatchEndpoint = null
+
+  async function postDiagnosticBatch(batch) {
+    if (supportsEventBatchEndpoint !== false) {
+      try {
+        await postBridge("/extension/event-batch", batch)
+        supportsEventBatchEndpoint = true
+        return
+      } catch (error) {
+        if (!/bridge HTTP 404/i.test(String(error?.message || error))) throw error
+        supportsEventBatchEndpoint = false
+      }
+    }
+    await Promise.all((batch.events || []).map(async (event) => {
+      const tasks = []
+      if (event.cdpEvent) tasks.push(postBridge("/extension/cdp-event", event.cdpEvent))
+      if (event.consoleEvent) tasks.push(postBridge("/extension/console-event", event.consoleEvent))
+      await Promise.all(tasks)
+    }))
+    await Promise.all(Object.entries(batch.droppedBySession || {}).map(([browserSessionId, count]) =>
+      postBridge("/extension/cdp-event", {
+        browserSessionId,
+        method: "Yunti.diagnosticEventsDropped",
+        params: { count: Number(count) || 0 },
+        receivedAt: new Date().toISOString(),
+      })
+    ))
+  }
+
+  const diagnosticEventBatcher = createDiagnosticEventBatcher({ postBatch: postDiagnosticBatch })
+
+  function queueDiagnosticEvent(session, tabId, method, params) {
+    if (!session?.browserSessionId) return
+    const receivedAt = new Date().toISOString()
+    const event = {
+      cdpEvent: {
+        browserSessionId: session.browserSessionId,
+        tabId,
+        method,
+        params: params || {},
+        receivedAt,
+      },
+    }
+    if (method === "Runtime.consoleAPICalled" || method === "Log.entryAdded") {
+      event.consoleEvent = forwardConsoleEvent(session, tabId, method, params || {})
+    }
+    diagnosticEventBatcher.enqueue(event)
+  }
 
   function dialogState(tabId) {
     const dialog = openDialogsByTab.get(Number(tabId))
@@ -93,6 +233,9 @@ export function createCdpController({
     chrome.debugger.onEvent.addListener((source, method, params) => {
       const tabId = source?.tabId
       if (!tabId) return
+      // The human trace recorder consumes Network.* directly; forwarding every
+      // request/response event to the bridge buffer would flood it.
+      if (String(method || "").startsWith("Network.")) return
       const session = sessionsByTab.get(tabId)
 
       if (method === "Page.javascriptDialogOpening") {
@@ -107,13 +250,9 @@ export function createCdpController({
           closedAtMs: 0,
           type: String(params?.type || "alert"),
         })
-        void postBridge("/extension/cdp-event", {
-          browserSessionId: session?.browserSessionId || "",
-          tabId,
-          method,
-          params: { type: params?.type || "alert", hasMessage: Boolean(params?.message) },
-          receivedAt: new Date().toISOString(),
-        }).catch(() => {})
+        queueDiagnosticEvent(session, tabId, method, {
+          type: params?.type || "alert", hasMessage: Boolean(params?.message),
+        })
         if (typeof onDialogEvent === "function") onDialogEvent("opened", tabId, session || null, params || {})
         notifyDialogOpen(tabId)
         return
@@ -126,30 +265,16 @@ export function createCdpController({
           closedAtMs: Date.now(),
           type: previous?.type || "alert",
         })
-        void postBridge("/extension/cdp-event", {
-          browserSessionId: session?.browserSessionId || "",
-          tabId,
-          method,
-          params: { result: params?.result ?? null, userInput: undefined },
-          receivedAt: new Date().toISOString(),
-        }).catch(() => {})
+        queueDiagnosticEvent(session, tabId, method, {
+          result: params?.result ?? null, userInput: undefined,
+        })
         if (typeof onDialogEvent === "function") onDialogEvent("closed", tabId, session || null, params || {})
         return
       }
       if (!session) return
 
       recordTraceEvent(tabId, method, params)
-      void postBridge("/extension/cdp-event", {
-        browserSessionId: session.browserSessionId,
-        tabId,
-        method,
-        params: params || {},
-        receivedAt: new Date().toISOString(),
-      }).catch(() => {})
-
-      if (method === "Runtime.consoleAPICalled" || method === "Log.entryAdded") {
-        void forwardConsoleEvent(session, tabId, method, params).catch(() => {})
-      }
+      queueDiagnosticEvent(session, tabId, method, params)
     })
     chrome.debugger.onDetach.addListener((source, reason) => {
       // A non-tab debuggee reports only a targetId. Drop the bookkeeping so a
@@ -236,6 +361,12 @@ export function createCdpController({
       attach = await ensureCdpAttached(targetTabId, protocolVersion)
     }
     const result = await chromeDebuggerSendCommand({ tabId: targetTabId }, method, params)
+    const domainCommand = method.match(/^(Page|Runtime|Log)\.(enable|disable)$/)
+    if (domainCommand) {
+      if (!cdpEnabledDomains.has(targetTabId)) cdpEnabledDomains.set(targetTabId, new Set())
+      if (domainCommand[2] === "enable") cdpEnabledDomains.get(targetTabId).add(domainCommand[1])
+      else cdpEnabledDomains.get(targetTabId).delete(domainCommand[1])
+    }
     return {
       browserSessionId: session.browserSessionId,
       tabId: targetTabId,
@@ -748,16 +879,38 @@ export function createCdpController({
     })
   }
 
-  async function ensureCdpAttached(tabId, protocolVersion = "1.3") {
+  async function ensureCdpAttached(tabId, protocolVersion = "1.3", options = {}) {
     if (!chrome.debugger?.attach) {
       throw new Error("chrome.debugger API is unavailable")
     }
-    if (cdpAttachedTabs.has(tabId)) {
-      await ensureCdpDomains(tabId, ["Page", "Runtime", "Log"])
-      return { attached: false, reused: true, protocolVersion }
+    const domains = Array.isArray(options.domains) ? options.domains : ["Page"]
+    const deadlineAt = Number.isFinite(Number(options.deadlineAt))
+      ? Number(options.deadlineAt)
+      : Date.now() + Math.max(250, Number(options.timeoutMs) || commandTimeoutMs)
+    const remainingMs = () => deadlineAt - Date.now()
+    const requireTime = (phase) => {
+      const remaining = remainingMs()
+      if (remaining >= 250) return remaining
+      const error = new Error(`YUNTI_CDP_TIMEOUT ${phase} exceeded the CDP operation deadline on tab ${tabId}. retryable=false retryBudget=0 recoveryAction=verify_state_before_retry`)
+      error.code = "YUNTI_CDP_TIMEOUT"
+      error.structuredFailure = {
+        code: error.code, retryable: false, retryBudget: 0, resultUncertain: true,
+        recoveryAction: "verify_state_before_retry",
+        diagnostics: { phase, tabId, effectiveTimeoutMs: options.timeoutMs || commandTimeoutMs },
+      }
+      throw error
     }
+    if (cdpAttachedTabs.has(tabId)) {
+      const domainStartedAt = Date.now()
+      const domainTimings = await ensureCdpDomains(tabId, domains, { remainingMs: () => requireTime("domain_enable") })
+      return {
+        attached: false, reused: true, protocolVersion,
+        timingsMs: { attach: 0, domains: domainTimings, domainEnable: Date.now() - domainStartedAt },
+      }
+    }
+    const attachStartedAt = Date.now()
     try {
-      await chromeDebuggerAttach({ tabId }, protocolVersion)
+      await chromeDebuggerAttachWithTimeout({ tabId }, protocolVersion, requireTime("attach"), tabId)
     } catch (error) {
       // The in-memory bookkeeping can fall out of sync with the browser while the
       // tab stays attached to this extension. Two paths lead there: an MV3
@@ -770,19 +923,102 @@ export function createCdpController({
       if (!/another debugger is already attached/i.test(String(error?.message || ""))) {
         throw error
       }
+      // "Another debugger" can also mean DevTools or a second Yunti build owns
+      // the tab. Probe before trusting the stale-attachment explanation; a
+      // timeout is inconclusive, only an explicit not-attached error is proof.
+      let ours = null
+      try {
+        await chromeDebuggerSendCommand(
+          { tabId },
+          "Runtime.evaluate",
+          { expression: "1", returnByValue: true },
+          { timeoutMs: Math.min(2_500, requireTime("attach_recovery")) }
+        )
+        ours = true
+      } catch (probeError) {
+        if (/not attached to the (tab|target)|no target with (the )?id/i.test(String(probeError?.message || ""))) {
+          ours = false
+        }
+      }
+      if (ours === false) {
+        const conflict = new Error(
+          `YUNTI_CDP_ATTACH_CONFLICT: tab ${tabId} is attached by another debugger (DevTools or another Yunti extension build). Close DevTools and disable the old Yunti 0.2.9 extension, then retry. retryable=true retryBudget=1 recoveryAction=detach_other_debugger_then_retry`
+        )
+        conflict.code = "YUNTI_CDP_ATTACH_CONFLICT"
+        conflict.structuredFailure = {
+          code: "YUNTI_CDP_ATTACH_CONFLICT",
+          retryable: true,
+          retryBudget: 1,
+          recoveryAction: "detach_other_debugger_then_retry",
+          resultUncertain: false,
+          recoverable: true,
+        }
+        throw conflict
+      }
     }
     cdpAttachedTabs.add(tabId)
-    await ensureCdpDomains(tabId, ["Page", "Runtime", "Log"])
-    return { attached: true, reused: false, protocolVersion }
+    const attachMs = Date.now() - attachStartedAt
+    const domainStartedAt = Date.now()
+    const domainTimings = await ensureCdpDomains(tabId, domains, { remainingMs: () => requireTime("domain_enable") })
+    return {
+      attached: true, reused: false, protocolVersion,
+      timingsMs: { attach: attachMs, domains: domainTimings, domainEnable: Date.now() - domainStartedAt },
+    }
   }
 
-  async function ensureCdpDomains(tabId, domains = []) {
+  async function ensureCdpDomains(tabId, domains = [], options = {}) {
     if (!cdpEnabledDomains.has(tabId)) cdpEnabledDomains.set(tabId, new Set())
     const enabled = cdpEnabledDomains.get(tabId)
+    const timings = {}
     for (const domain of domains) {
-      if (enabled.has(domain)) continue
-      await chromeDebuggerSendCommand({ tabId }, `${domain}.enable`, {})
+      if (enabled.has(domain)) {
+        timings[domain] = 0
+        continue
+      }
+      const remaining = options.remainingMs?.()
+      const timeoutMs = remaining === undefined ? commandTimeoutMs : remaining
+      if (timeoutMs < 250) {
+        const error = new Error(`YUNTI_CDP_TIMEOUT ${domain}.enable exceeded the CDP operation deadline on tab ${tabId}. retryable=false retryBudget=0 recoveryAction=verify_state_before_retry`)
+        error.code = "YUNTI_CDP_TIMEOUT"
+        error.structuredFailure = {
+          code: error.code, retryable: false, retryBudget: 0, resultUncertain: true,
+          recoveryAction: "verify_state_before_retry",
+          diagnostics: { phase: "domain_enable", method: `${domain}.enable`, tabId, effectiveTimeoutMs: commandTimeoutMs },
+        }
+        throw error
+      }
+      const startedAt = Date.now()
+      await chromeDebuggerSendCommand({ tabId }, `${domain}.enable`, {}, {
+        timeoutMs,
+      })
       enabled.add(domain)
+      timings[domain] = Date.now() - startedAt
+    }
+    return timings
+  }
+
+  async function chromeDebuggerAttachWithTimeout(target, protocolVersion, timeoutMs, tabId) {
+    let timer
+    try {
+      return await Promise.race([
+        chromeDebuggerAttach(target, protocolVersion),
+        new Promise((_resolve, reject) => {
+          timer = setTimeout(() => {
+            cdpAttachedTabs.delete(tabId)
+            cdpEnabledDomains.delete(tabId)
+            const error = new Error(`YUNTI_CDP_TIMEOUT debugger.attach did not answer within ${timeoutMs}ms on tab ${tabId}. retryable=false retryBudget=0 recoveryAction=verify_state_before_retry`)
+            error.code = "YUNTI_CDP_TIMEOUT"
+            error.structuredFailure = {
+              code: error.code, retryable: false, retryBudget: 0, resultUncertain: true,
+              recoveryAction: "verify_state_before_retry",
+              diagnostics: { phase: "attach", method: "debugger.attach", tabId, effectiveTimeoutMs: timeoutMs },
+            }
+            reject(error)
+          }, timeoutMs)
+        }),
+      ])
+    } finally {
+      if (timer) clearTimeout(timer)
     }
   }
 
@@ -829,18 +1065,38 @@ export function createCdpController({
   }
 
   function chromeDebuggerSendCommand(target, method, params, options = {}) {
-    return withCommandTimeout(
+    const sendOnce = () =>
       new Promise((resolve, reject) => {
         chrome.debugger.sendCommand(target, method, params, (result) => {
           const error = chrome.runtime.lastError
           if (error) reject(new Error(error.message))
           else resolve(result)
         })
-      }),
-      target,
-      method,
-      options
-    )
+      })
+    const attempt = withCommandTimeout(sendOnce(), target, method, options)
+    return attempt.catch(async (error) => {
+      // Chrome can drop an attachment without notifying the worker (extension
+      // reload, devtools race). Repair the bookkeeping once and resend instead
+      // of surfacing "Debugger is not attached".
+      if (!/not attached to the (tab|target) with id/i.test(String(error?.message || ""))) throw error
+      const tabId = Number(target?.tabId)
+      const targetId = String(target?.targetId || "")
+      try {
+        if (Number.isFinite(tabId) && tabId > 0) {
+          cdpAttachedTabs.delete(tabId)
+          cdpEnabledDomains.delete(tabId)
+          await chromeDebuggerAttach({ tabId }, "1.3")
+        } else if (targetId) {
+          cdpAttachedTargets.delete(targetId)
+          await chromeDebuggerAttach({ targetId }, "1.3")
+        } else {
+          throw error
+        }
+      } catch {
+        throw error
+      }
+      return withCommandTimeout(sendOnce(), target, method, options)
+    })
   }
 
   function withCommandTimeout(promise, target, method, options = {}) {
@@ -908,14 +1164,23 @@ export function createCdpController({
       completed: false,
     }
     traceBuffers.set(tabId, buffer)
-    await chromeDebuggerSendCommand({ tabId }, "Tracing.end", {})
-    await waitForTraceComplete(tabId, 5000)
+    // Tracing.end can block while the renderer flushes a large trace. Return
+    // the events collected so far instead of holding the tool call for 15s.
+    let endTimedOut = false
+    try {
+      await chromeDebuggerSendCommand({ tabId }, "Tracing.end", {}, { timeoutMs: 3000 })
+    } catch {
+      endTimedOut = true
+    }
+    await waitForTraceComplete(tabId, 2000)
     const events = buffer.events || []
     const durationMs = Date.now() - (buffer.startedAt || Date.now())
     traceBuffers.delete(tabId)
     return {
       events: events.slice(0, 1000),
       eventsTruncated: events.length > 1000,
+      completed: Boolean(buffer.completed),
+      endTimedOut,
       durationMs,
       browserSessionId: session.browserSessionId,
     }
@@ -953,6 +1218,8 @@ export function createCdpController({
     detachCdpTab,
     dialogState,
     ensureCdpAttached,
+    flushDiagnosticEvents: () => diagnosticEventBatcher.drain(),
+    diagnosticEventStats: diagnosticEventBatcher.stats,
     getBrowserTarget,
     installCdpEventForwarder,
     lastDialogActivity,

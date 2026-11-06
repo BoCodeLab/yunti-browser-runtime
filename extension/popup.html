@@ -7,25 +7,179 @@
     <link rel="stylesheet" href="popup.css" />
   </head>
   <body>
-    <main>
-      <h1>Yunti Browser Runtime</h1>
-      <p id="status">正在读取状态...</p>
-      <button id="refresh">刷新状态</button>
-      <details id="advancedSettings">
-        <summary>高级设置</summary>
-        <label>
-          Bridge URL
-          <input id="bridgeUrl" autocomplete="off" />
+    <main class="app">
+      <header class="app-header">
+        <div class="brand">
+          <span class="brand-logo" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none">
+              <path
+                d="M7.2 18.2h9.1a4.1 4.1 0 0 0 .6-8.16A5.4 5.4 0 0 0 6.6 8.9a4.65 4.65 0 0 0 .6 9.3Z"
+                fill="url(#cloudFill)"
+              />
+              <path d="M8.3 13.4h7.4" stroke="#fff" stroke-width="1.7" stroke-linecap="round" />
+              <defs>
+                <linearGradient id="cloudFill" x1="4" y1="6" x2="21" y2="20" gradientUnits="userSpaceOnUse">
+                  <stop stop-color="#2dd4bf" />
+                  <stop offset="1" stop-color="#0f766e" />
+                </linearGradient>
+              </defs>
+            </svg>
+          </span>
+          <div class="brand-text">
+            <h1>Yunti Browser Runtime</h1>
+            <p id="status" class="status">正在读取状态…</p>
+          </div>
+        </div>
+        <button id="refresh" class="icon-button" type="button" title="刷新状态" aria-label="刷新状态">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <path d="M20 11a8 8 0 1 0-2.3 6" />
+            <path d="M20 4v7h-7" />
+          </svg>
+        </button>
+      </header>
+
+      <section class="card record-card">
+        <div class="card-head">
+          <span class="section-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none">
+              <rect x="3" y="6" width="12" height="12" rx="3.5" fill="#0f766e" />
+              <path d="m15 10.5 4.4-2.4a.9.9 0 0 1 1.35.79v6.22a.9.9 0 0 1-1.35.79L15 13.5v-3Z" fill="#0f766e" />
+              <circle cx="9" cy="12" r="2.1" fill="#fff" />
+            </svg>
+          </span>
+          <div class="card-title">
+            <h2>真人操作录制</h2>
+            <p class="muted">记录真实操作，生成可复现轨迹</p>
+          </div>
+          <span class="rec-badge" id="recBadge"><i></i>待机</span>
+        </div>
+
+        <label class="select-wrap">
+          <select id="traceScope" aria-label="录制范围">
+            <option value="all">全部标签（推荐）</option>
+            <option value="current">仅当前标签</option>
+          </select>
+          <svg class="select-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <path d="m6 9 6 6 6-6" />
+          </svg>
         </label>
-        <label>
-          页面匹配
-          <textarea id="platformMatches" rows="3"></textarea>
-        </label>
-        <label>
-          Bridge Token（可选）
-          <input id="bridgeToken" autocomplete="off" type="password" />
-        </label>
-        <button id="save">保存设置</button>
+
+        <div class="options">
+          <label class="option">
+            <input type="checkbox" id="traceScreenshots" checked />
+            <span class="option-box" aria-hidden="true"></span>
+            <span class="option-text">每步页面截图</span>
+          </label>
+          <label class="option">
+            <input type="checkbox" id="traceBodies" checked />
+            <span class="option-box" aria-hidden="true"></span>
+            <span class="option-text">请求体 / 响应体（含请求头，不脱敏）</span>
+          </label>
+        </div>
+
+        <div class="actions">
+          <button id="traceStart" class="btn primary" type="button">
+            <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="2" />
+              <path d="M10 8.6v6.8l5.4-3.4L10 8.6Z" fill="currentColor" />
+            </svg>
+            开始录制
+          </button>
+          <button id="traceStop" class="btn ghost" type="button" disabled>
+            <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M9 5.5v13M15 5.5v13" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+            </svg>
+            停止并保存
+          </button>
+        </div>
+
+        <div class="record-status-row">
+          <span class="line" aria-hidden="true"></span>
+          <p id="traceStatus" class="record-status">未在录制</p>
+          <span class="line" aria-hidden="true"></span>
+        </div>
+      </section>
+
+      <section class="card recent-card is-empty" id="recentCard">
+        <div class="recent-head">
+          <span class="recent-title">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <circle cx="12" cy="12" r="8.5" />
+              <path d="M12 7.5V12l3 2" />
+            </svg>
+            上次录制
+          </span>
+          <span class="recent-dot" id="recentDot" aria-hidden="true"></span>
+        </div>
+
+        <p id="recentEmpty" class="recent-empty">还没有录制记录</p>
+
+        <div id="recentDetail" class="recent-detail" hidden>
+          <div class="recent-row">
+            <span class="recent-label">Trace ID</span>
+            <span id="traceIdPill" class="trace-pill"></span>
+          </div>
+          <div class="recent-row">
+            <span class="recent-label">产物路径</span>
+            <span id="tracePath" class="path-pill" title=""></span>
+          </div>
+          <p id="traceMeta" class="recent-meta"></p>
+          <div class="recent-actions">
+            <button id="traceCopy" class="btn subtle" type="button">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+                <rect x="9" y="9" width="10" height="10" rx="2.5" />
+                <path d="M6.5 15.5H6A2.5 2.5 0 0 1 3.5 13V6A2.5 2.5 0 0 1 6 3.5h7A2.5 2.5 0 0 1 15.5 6v.5" />
+              </svg>
+              复制产物路径
+            </button>
+            <button id="traceAgent" class="btn subtle" type="button">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+                <rect x="9" y="9" width="10" height="10" rx="2.5" />
+                <path d="M6.5 15.5H6A2.5 2.5 0 0 1 3.5 13V6A2.5 2.5 0 0 1 6 3.5h7A2.5 2.5 0 0 1 15.5 6v.5" />
+              </svg>
+              复制给 Agent 的指令
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <p class="warning">
+        <svg class="warning-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path d="M12 3.6 21 19.5H3L12 3.6Z" fill="#f59e0b" />
+          <path d="M12 9v4.6" stroke="#fff" stroke-width="1.8" stroke-linecap="round" />
+          <circle cx="12" cy="16.6" r="1" fill="#fff" />
+        </svg>
+        <span>产物含密码 / cookie 等明文，仅存本机，请勿外发。</span>
+      </p>
+
+      <details id="advancedSettings" class="card advanced">
+        <summary>
+          <span class="advanced-label">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round">
+              <circle cx="12" cy="12" r="3.2" />
+              <path d="M19 12a7 7 0 0 0-.12-1.3l2-1.55-2-3.46-2.37.95a7 7 0 0 0-2.25-1.3L14 3h-4l-.26 2.34a7 7 0 0 0-2.25 1.3L5.12 5.7l-2 3.46 2 1.55A7 7 0 0 0 5 12c0 .44.04.87.12 1.3l-2 1.55 2 3.46 2.37-.95a7 7 0 0 0 2.25 1.3L10 21h4l.26-2.34a7 7 0 0 0 2.25-1.3l2.37.95 2-3.46-2-1.55c.08-.43.12-.86.12-1.3Z" />
+            </svg>
+            高级设置
+          </span>
+          <svg class="chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <path d="m6 9 6 6 6-6" />
+          </svg>
+        </summary>
+        <div class="advanced-body">
+          <label class="field">
+            <span class="field-label">Bridge URL</span>
+            <input id="bridgeUrl" autocomplete="off" />
+          </label>
+          <label class="field">
+            <span class="field-label">页面匹配</span>
+            <textarea id="platformMatches" rows="2" placeholder="*"></textarea>
+          </label>
+          <label class="field">
+            <span class="field-label">Bridge Token（可选）</span>
+            <input id="bridgeToken" autocomplete="off" type="password" />
+          </label>
+          <button id="save" class="btn ghost" type="button">保存设置</button>
+        </div>
       </details>
     </main>
     <script type="module" src="popup.js"></script>

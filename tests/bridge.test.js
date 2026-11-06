@@ -675,7 +675,7 @@ test("Chrome and Edge controllers coexist and route their own page sessions", as
   assert.equal(hub.sessions.has("yunti-page-7-edge-profile-1"), true)
 })
 
-test("protocol mismatch fails before a browser request is queued", async () => {
+test("protocol mismatch blocks writes before a browser request is queued", async () => {
   const hub = new BridgeHub({
     expectedExtensionVersion: PACKAGE_VERSION,
     expectedProtocolVersion: CURRENT_EXTENSION_PROTOCOL_VERSION,
@@ -690,8 +690,9 @@ test("protocol mismatch fails before a browser request is queued", async () => {
   })
 
   assert.equal(hub.health({ userId: "u1" }).compatibility.ok, false)
+  assert.equal(hub.assertUserExtensionCompatibility("u1", { readOnly: true }).degraded, true)
   await assert.rejects(
-    hub.callTool("yunti_list_browser_targets", { userId: "u1" }, 1000),
+    hub.callTool("yunti_new_page", { userId: "u1", url: "about:blank" }, 1000),
     /YUNTI_EXTENSION_PROTOCOL_MISMATCH.*retryBudget=0/
   )
   assert.equal(hub.sessions.get("controller-old").queue.length, 0)
@@ -700,7 +701,7 @@ test("protocol mismatch fails before a browser request is queued", async () => {
     jsonrpc: "2.0",
     id: 25,
     method: "tools/call",
-    params: { name: "yunti_list_browser_targets", arguments: { userId: "u1" } },
+    params: { name: "yunti_new_page", arguments: { userId: "u1", url: "about:blank" } },
   }, { mode: "owner", hub })
   assert.equal(response.result.isError, true)
   assert.equal(
@@ -2807,7 +2808,7 @@ test("protocol version and version references agree across the shipped surfaces"
   // Every published tool has a schema and a unique name.
   const names = TOOLS.map((tool) => tool.name)
   assert.equal(new Set(names).size, names.length)
-  assert.equal(names.length, 54)
+  assert.equal(names.length, 79)
   for (const tool of TOOLS) {
     assert.equal(typeof tool.inputSchema, "object", `${tool.name} is missing an inputSchema`)
     assert.equal(tool.inputSchema.type, "object", `${tool.name} schema must be an object`)

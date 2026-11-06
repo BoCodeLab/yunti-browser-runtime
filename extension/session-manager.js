@@ -9,6 +9,8 @@ import {
   normalizePlatformMatches,
   platformLabelForUrl,
 } from "./settings.js"
+import { createSessionStore } from "./session-store.js"
+import { createOperationDiagnostics, DIAGNOSTICS_VERSION } from "./operation-diagnostics.js"
 
 const DEFAULT_CONTENT_SCRIPT_PROBE_TIMEOUT_MS = 1500
 const DEFAULT_CONTENT_SCRIPT_INJECTION_TIMEOUT_MS = 3000
@@ -56,7 +58,19 @@ export function createSessionManager(options = {}) {
     options.controllerToolQueueWaitTimeoutMs,
     Math.max(2_000, Math.min(8_000, Math.round(controllerToolTimeoutMs / 3)))
   )
+  // Session store owns isolated windows and borrow bookkeeping. Load it in the
+  // background so a restarted service worker reconciles its journal before the
+  // first page registration tries to attribute a tab to a session.
+  const sessionStore = options.sessionStore || createSessionStore({ chromeApi: chrome })
+  void sessionStore.load().catch(() => null)
   const sessionsByTab = new Map()
+  // Timestamp of the last trusted human input per tab. Cooperation is a hard
+  // guard, not a suggestion: a write that races the person using the page is
+  // rejected so the agent can re-observe instead of fighting them.
+  const humanInputByTab = new Map()
+  // CDP-dispatched input produces trusted DOM events. While the extension is
+  // performing an agent action, those events must not be mistaken for a person.
+  const agentInputUntilByTab = new Map()
   const pendingTabRecovery = new Map()
   const lastInjectionAtByTab = new Map()
   let controllerPoller = null
@@ -64,6 +78,7 @@ export function createSessionManager(options = {}) {
   let controllerPollerLastProgressAt = 0
   const tabToolQueues = new Map()
   const activeToolOperations = new Set()
+  const operationDiagnostics = createOperationDiagnostics()
   let exclusiveToolLane = Promise.resolve()
   let browserToolLane = Promise.resolve()
   let controllerSession = null
@@ -237,6 +252,7 @@ export function createSessionManager(options = {}) {
     const browserSessionId = await getBrowserControllerId()
     const browserInstanceId = browserSessionId
     const liveTabIds = await currentLiveTabIds()
+    const inventoryCapturedAt = new Date().toISOString()
     if (stopped) return { ok: false, reason: "stopped" }
     const tabHandles = await tabHandlesForTabs(liveTabIds, browserInstanceId).catch(() => ({}))
     const session = {
@@ -250,6 +266,7 @@ export function createSessionManager(options = {}) {
       title: "Yunti Browser Runtime",
       browserInstanceId,
       liveTabIds,
+      inventoryCapturedAt,
       tabHandles,
       client: normalizeClientInfo(getBackgroundClientInfo(browserInstanceId)),
       protocolVersion: EXTENSION_PROTOCOL_VERSION,
@@ -259,6 +276,7 @@ export function createSessionManager(options = {}) {
         stablePageSessionIds: true,
         multiBrowserController: true,
         stablePageHandle: true,
+        observationDiagnosticsVersion: DIAGNOSTICS_VERSION,
       },
       auth: {
         state: "browser_controller",
@@ -324,6 +342,7 @@ export function createSessionManager(options = {}) {
           if (controller.signal.aborted) break
           if (controllerSession) {
             controllerSession.liveTabIds = liveTabIds
+            controllerSession.inventoryCapturedAt = new Date().toISOString()
             controllerSession.tabHandles = await tabHandlesForTabs(
               liveTabIds,
               controllerSession.browserInstanceId || session.browserInstanceId
@@ -405,7 +424,7 @@ export function createSessionManager(options = {}) {
     const queuedAt = Date.now()
     const operation = new AbortController()
     let executionStarted = false, queueExpired = false
-    let executionStartedAt = 0, effectiveTimeoutMs = 0
+    let executionStartedAt = 0, effectiveTimeoutMs = 0, diagnostic = null
     const publishFailure = async (error, phase) => !stopped && postBridge("/extension/result", {
       browserSessionId: session.browserSessionId, requestId: event.id, ok: false,
       error: error?.message || String(error),
@@ -415,6 +434,7 @@ export function createSessionManager(options = {}) {
         resultUncertain: phase !== "queue",
         recoveryAction: phase === "queue" ? "retry_once_after_lane_is_ready" : "verify_state_before_retry",
         diagnostics: {
+          ...diagnostic?.snapshot(),
           operationId: event.id, phase,
           queuedMs: (executionStartedAt || Date.now()) - queuedAt,
           executedMs: executionStartedAt ? Date.now() - executionStartedAt : 0,
@@ -468,10 +488,17 @@ export function createSessionManager(options = {}) {
         const remainingMs = Number.isFinite(deadlineAt)
           ? deadlineAt - Date.now()
           : controllerToolTimeoutMs
-        const declaredMs = ["yunti_wait_for", "yunti_evaluate_script"].includes(event.tool) ? Math.max(0, Number(event.arguments?.timeoutMs) || 0) : 0
+        const declaredMs = ["yunti_wait_for", "yunti_evaluate_script"].includes(event.tool)
+          ? Math.max(0, Number(event.arguments?.timeoutMs) || 0)
+          : event.tool === "yunti_trace_stop"
+            ? 20_000
+            : 0
         const budgetMs = Math.min(Math.max(controllerToolTimeoutMs, declaredMs + 2000), remainingMs)
         executionStarted = true
         executionStartedAt = Date.now()
+        if (event.tool === "yunti_observe_page") {
+          diagnostic = operationDiagnostics.begin(event.id, Number(event.route?.tabId))
+        }
         effectiveTimeoutMs = Math.min(budgetMs, Math.max(controllerToolWatchdogMs, declaredMs ? declaredMs + 1000 : 0))
         activeToolOperations.add(operation)
         // The one-shot watchdog bounds how long this request holds the lane,
@@ -479,7 +506,7 @@ export function createSessionManager(options = {}) {
         // signalled here so the queue can drain; the abandoned operation is
         // discarded when its (late) result arrives.
         await withTimeout(
-          toolRequestHandler(null, session, { ...event, signal: operation.signal }),
+          toolRequestHandler(null, session, { ...event, signal: operation.signal, operationDiagnostics: diagnostic }),
           effectiveTimeoutMs,
           `Browser tool execution timed out inside the extension: ${event.tool || "unknown"}`,
           operation.signal
@@ -488,6 +515,7 @@ export function createSessionManager(options = {}) {
         operation.abort()
         await publishFailure(error, executionStarted ? "execution" : "queue")
       } finally {
+        diagnostic?.close()
         activeToolOperations.delete(operation)
       }
     })
@@ -558,10 +586,49 @@ export function createSessionManager(options = {}) {
     return promise
   }
 
+  // Chrome's Memory Saver discards idle tabs. A discarded tab cannot host the
+  // content script, but it is recoverable: reload it in place (never activate
+  // the user's tab) and wait for the load to settle before deciding it is
+  // unsupported. Returning a failure here is what made "click a background tab"
+  // look like a broken browser rather than a sleeping page.
+  async function wakeDiscardedTab(tabId, { timeoutMs = 10_000, pollMs = 100 } = {}) {
+    if (typeof chrome.tabs.reload !== "function") {
+      return { ok: false, error: "chrome.tabs.reload is unavailable in this browser build" }
+    }
+    try {
+      await chrome.tabs.reload(tabId)
+    } catch (error) {
+      return { ok: false, error: error?.message || String(error) }
+    }
+    const deadline = Date.now() + timeoutMs
+    while (Date.now() < deadline) {
+      await delay(pollMs)
+      const tab = await chrome.tabs.get(tabId).catch(() => null)
+      if (!tab) return { ok: false, error: `tab ${tabId} disappeared while waking` }
+      if (!tab.discarded && tab.status === "complete") return { ok: true, tab, woke: true }
+    }
+    return { ok: false, error: `tab ${tabId} was discarded and did not finish waking within ${timeoutMs}ms` }
+  }
+
   async function recoverTabRegistration(tabId, options = {}) {
     const settings = options.settings || (await getSettings())
     cachedPlatformMatches = settings.platformMatches
-    const tab = options.tab || (await chrome.tabs.get(tabId).catch(() => null))
+    let tab = options.tab || (await chrome.tabs.get(tabId).catch(() => null))
+    if (tab?.discarded) {
+      const wake = await wakeDiscardedTab(tabId)
+      if (!wake.ok) {
+        return {
+          ok: false,
+          reason: "discarded_wake_failed",
+          code: "YUNTI_TAB_DISCARDED",
+          error: wake.error,
+          recoverable: true,
+          nextStepHint:
+            "The tab was discarded by Chrome to save memory and did not wake. Open or reload it once, then retry; disabling Memory Saver for this profile also prevents it.",
+        }
+      }
+      tab = wake.tab
+    }
     if (!isInjectableTab(tab, settings)) {
       return { ok: true, skipped: true, reason: "unsupported_tab" }
     }
@@ -631,7 +698,9 @@ export function createSessionManager(options = {}) {
 
   function isInjectableTab(tab, settings) {
     if (!tab?.id) return false
-    if (tab.discarded) return false
+    // Discarded tabs are woken by recoverTabRegistration before this runs; a
+    // discarded tab that reaches here could not be woken, and the caller already
+    // receives YUNTI_TAB_DISCARDED instead of the misleading "unsupported_tab".
     return isPlatformUrl(tab.url, settings)
   }
 
@@ -707,6 +776,8 @@ export function createSessionManager(options = {}) {
 
   async function handleMessage(message, sender) {
     switch (message?.type) {
+      case "yunti_tool_progress":
+        return { ok: operationDiagnostics.receive(message, sender) }
       case "yunti_content_ready":
         return registerContentSession(sender.tab, message.page)
       case "yunti_is_supported_page":
@@ -729,6 +800,18 @@ export function createSessionManager(options = {}) {
         return getPanelState()
       case "yunti_panel_refresh_active":
         return refreshActiveTab()
+      case "yunti_human_input": {
+        const tabId = Number(sender?.tab?.id)
+        if (Number.isFinite(tabId) && tabId > 0) {
+          const agentUntil = agentInputUntilByTab.get(tabId) || 0
+          if (Date.now() < agentUntil) return { ok: true, ignored: "agent-input" }
+          humanInputByTab.set(tabId, Date.now())
+          while (humanInputByTab.size > 50) {
+            humanInputByTab.delete(humanInputByTab.keys().next().value)
+          }
+        }
+        return { ok: true }
+      }
       default:
         return { ok: false, error: `unknown message: ${message?.type}` }
     }
@@ -750,10 +833,13 @@ export function createSessionManager(options = {}) {
     const browserSessionId =
       sessionsByTab.get(tab.id)?.browserSessionId ||
       stablePageSessionId(tab.id, browserControllerId, tabGeneration)
+    await sessionStore.load().catch(() => null)
+    const owningSession = sessionStore.sessionForTab(tab.id)
     const session = {
       browserSessionId,
       pageHandleId,
       tabGeneration,
+      sessionId: owningSession?.sessionId || "",
       kind: "page",
       userId: settings.localUserId || "",
       displayName: settings.localUserName || "",
@@ -788,7 +874,7 @@ export function createSessionManager(options = {}) {
     }
   }
 
-  async function forwardConsoleEvent(session, tabId, method, params = {}) {
+  function forwardConsoleEvent(session, tabId, method, params = {}) {
     let level = "log"
     let text = ""
     let source = "console-api"
@@ -801,15 +887,15 @@ export function createSessionManager(options = {}) {
     if (method === "Runtime.consoleAPICalled") {
       source = "console-api"
       level = String(params.type || "log").toLowerCase()
-      args = (params.args || []).map((arg) => {
-        if (arg.type === "string") return String(arg.value || "")
+      args = (params.args || []).slice(0, 20).map((arg) => {
+        if (arg.type === "string") return String(arg.value || "").slice(0, 500)
         if (arg.type === "number" || arg.type === "boolean") {
-          return String(arg.value)
+          return String(arg.value).slice(0, 500)
         }
         if (arg.type === "undefined") return "undefined"
         if (arg.type === "null") return "null"
-        if (arg.type === "object" && arg.description) return arg.description
-        return arg.type || "unknown"
+        if (arg.type === "object" && arg.description) return String(arg.description).slice(0, 500)
+        return String(arg.type || "unknown").slice(0, 500)
       })
       text = args.filter((arg) => typeof arg === "string").join(" ") || args.join(" ")
       stackTrace = formatConsoleStackTrace(params.stackTrace)
@@ -824,7 +910,7 @@ export function createSessionManager(options = {}) {
       if (entry.stackTrace) stackTrace = formatConsoleStackTrace(entry.stackTrace)
     }
 
-    await postBridge("/extension/console-event", {
+    return {
       browserSessionId: session.browserSessionId,
       tabId,
       level,
@@ -836,7 +922,7 @@ export function createSessionManager(options = {}) {
       lineNumber,
       columnNumber,
       timestamp: new Date().toISOString(),
-    }).catch(() => {})
+    }
   }
 
   async function postBridge(path, body) {
@@ -891,12 +977,22 @@ export function createSessionManager(options = {}) {
       const healthUrl = userId
         ? `${settings.bridgeUrl}/health?userId=${userId}`
         : `${settings.bridgeUrl}/health`
-      const response = await fetch(healthUrl, {
-        headers: bridgeHeaders(settings),
-      })
-      bridge = await response.json()
+      // The popup is a UI surface: never let an unresponsive bridge hold its
+      // initial state request open indefinitely. A short timeout lets the
+      // popup render with "Bridge 未连接" instead of appearing frozen.
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), 1_500)
+      try {
+        const response = await fetch(healthUrl, {
+          headers: bridgeHeaders(settings),
+          signal: controller.signal,
+        })
+        bridge = await response.json()
+      } finally {
+        clearTimeout(timer)
+      }
     } catch {
-      bridge = { ok: false }
+      bridge = { ok: false, unreachable: true }
     }
     return {
       ok: true,
@@ -923,6 +1019,7 @@ export function createSessionManager(options = {}) {
 
   function stop() {
     for (const operation of activeToolOperations) operation.abort()
+    operationDiagnostics.clear()
     stopped = true
     controllerPoller?.abort()
     controllerPoller = null
@@ -953,6 +1050,32 @@ export function createSessionManager(options = {}) {
     stopControllerPolling,
     tabGenerationFor,
     tabHandlesForTabs,
+    // Session lifecycle and borrow bookkeeping (A batch).
+    startSession: sessionStore.startSession,
+    listSessions: sessionStore.listSessions,
+    sessionStatus: sessionStore.status,
+    stopSession: sessionStore.stopSession,
+    borrowTab: sessionStore.borrowTab,
+    returnTab: sessionStore.returnTab,
+    sessionForTab: sessionStore.sessionForTab,
+    validateSessionAccess: sessionStore.validateTabAccess,
+    recentHumanInput: (tabId) => humanInputByTab.get(Number(tabId)) || 0,
+    markAgentInput: (tabId, durationMs = 1500) => {
+      const id = Number(tabId)
+      if (!Number.isFinite(id) || id <= 0) return { ok: false }
+      agentInputUntilByTab.set(id, Date.now() + Math.max(250, Number(durationMs) || 1500))
+      while (agentInputUntilByTab.size > 50) {
+        agentInputUntilByTab.delete(agentInputUntilByTab.keys().next().value)
+      }
+      return { ok: true }
+    },
+    clearHumanInput: (tabId) => {
+      if (tabId === undefined) humanInputByTab.clear()
+      else humanInputByTab.delete(Number(tabId))
+      return { ok: true }
+    },
+    wakeDiscardedTab,
+    getSessionStore: () => sessionStore,
   }
 }
 

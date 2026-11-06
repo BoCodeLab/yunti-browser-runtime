@@ -42,7 +42,7 @@
   let observedUrl = ""
   const activeWaits = new Set()
 
-  function observePage(args = {}) {
+  function observePage(args = {}, progress = () => {}) {
     const mode = args.mode === "fullPage" ? "fullPage" : "viewport"
     const responseMode = args.responseMode === "delta" ? "delta" : "full"
     const maxElements = clampInteger(args.maxElements, 1, MAX_ELEMENTS, DEFAULT_MAX_ELEMENTS)
@@ -62,11 +62,14 @@
     const nodes = responseMode === "delta" ? null : new Map()
 
     const scope = mode === "fullPage" ? "fullPage" : "viewport"
+    progress("candidates_start")
     const candidates = collectInteractiveCandidates()
+    progress("candidates_done", { candidateCount: candidates.length })
     const elements = []
     const textLines = []
     let uidCounter = 0
 
+    progress("describe_start")
     for (const element of candidates) {
       if (elements.length >= maxElements) break
       if (isYuntiWidgetElement(element)) continue
@@ -88,7 +91,9 @@
       if (includeTextTree) textLines.push(formatTextTreeLine(item))
     }
 
+    progress("describe_done", { returnedElements: elements.length })
     const textTree = includeTextTree ? truncateText(textLines.filter(Boolean).join("\n"), maxTextLength) : undefined
+    progress("scroll_scan_start")
     const scrollableContainers = collectScrollableContainers({
       includeRects,
       maxElements: Math.min(50, maxElements),
@@ -96,7 +101,9 @@
       redactions,
       uidScope,
       nodes,
+      progress,
     })
+    progress("scroll_scan_done", { scrollableCount: scrollableContainers.length })
     const hints = buildHints(elements, scrollableContainers)
     const warnings = []
     if (redaction === "off") warnings.push("DOM observation redaction is off; use only for explicit local debugging.")
@@ -681,7 +688,9 @@
   function collectScrollableContainers(options) {
     const containers = []
     let uidCounter = 0
-    for (const element of collectScrollableCandidates()) {
+    const candidates = collectScrollableCandidates()
+    options.progress?.("scroll_candidates_done", { scrollCandidateCount: candidates.length })
+    for (const element of candidates) {
       if (containers.length >= options.maxElements) break
       if (isYuntiWidgetElement(element) || !isVisible(element) || !isScrollable(element)) continue
       uidCounter += 1

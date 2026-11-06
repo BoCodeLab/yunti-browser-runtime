@@ -432,7 +432,7 @@ const cdpResponses = options.cdpResponses ? [...options.cdpResponses] : null
       },
       delayCdp: async () => {},
       detachCdpTab: async () => ({}),
-      ensureCdpAttached: async () => {},
+      ensureCdpAttached: async () => ({ timingsMs: { attach: 0, domains: { Page: 0 } } }),
       getBrowserTarget: async () => ({}),
       listBrowserTargets: async () => ({}),
       sendCdpCommand: async (tabId, session, args) => {

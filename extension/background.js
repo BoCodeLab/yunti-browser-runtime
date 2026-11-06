@@ -2,12 +2,15 @@ import { createCdpController } from "./cdp.js"
 import { installNetworkMonitor } from "./network-monitor.js"
 import { createSessionManager } from "./session-manager.js"
 import { createToolDispatcher } from "./tool-handlers.js"
+import { createHumanTraceRecorder } from "./human-trace-recorder.js"
+import { createVideoRecorder } from "./video-recorder.js"
 import { installSettingsCacheInvalidation } from "./settings.js"
 
 const BRIDGE_RECOVERY_ALARM_NAME = "yunti_bridge_recovery"
 const FAST_RECOVERY_DELAYS_MS = [1000, 3000, 8000, 15000, 30000]
 
 const sessionManager = createSessionManager()
+const videoRecorder = createVideoRecorder()
 const {
   forwardConsoleEvent,
   postBridge,
@@ -21,11 +24,15 @@ const cdp = createCdpController({
 })
 
 const { detachCdpTab, installCdpEventForwarder } = cdp
+const humanTraceRecorder = createHumanTraceRecorder({ cdp, sessionsByTab, postBridge })
 const { executeToolRequest } = createToolDispatcher({
   sessionsByTab,
   postBridge,
   ensureTabRegistered: sessionManager.ensureTabRegistered,
   cdp,
+  sessionManager,
+  videoRecorder,
+  humanTraceRecorder,
   getPlatformMatches: sessionManager.getPlatformMatches,
   getCaptureDiagnostics: sessionManager.getCaptureDiagnostics,
 })
@@ -80,7 +87,47 @@ chrome.alarms?.onAlarm?.addListener((alarm) => {
   recoverBrowserController("bridge_recovery_alarm")
 })
 
+// The offscreen recorder posts its finished blob back here. This listener only
+// settles the pending stop promise, so it never answers the message itself.
+chrome.runtime.onMessage.addListener((message) => {
+  if (message?.type === "yunti_recording_done") {
+    videoRecorder.handleOffscreenMessage(message)
+  }
+  return false
+})
+
+// Human demonstration events are captured by the content script and routed to
+// the trace recorder; they do not need a bridge round trip.
+chrome.runtime.onMessage.addListener((message, sender) => {
+  if (message?.type === "yunti_human_action" && humanTraceRecorder.isRecording()) {
+    humanTraceRecorder.handleActionMessage(message, sender)
+  }
+  return false
+})
+
+// Popup controls for the human demonstration recorder. The popup talks to the
+// service worker directly so recording never needs an agent or the bridge.
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (message?.type !== "yunti_trace_control") return false
+  void handleHumanTraceControl(message).then(sendResponse, (error) =>
+    sendResponse({ ok: false, error: error?.message || String(error) })
+  )
+  return true
+})
+
+async function handleHumanTraceControl(message) {
+  if (message.action === "start") return humanTraceRecorder.start(message.options || {})
+  if (message.action === "stop") return humanTraceRecorder.stop()
+  const status = humanTraceRecorder.status()
+  if (status.recording) return status
+  const { yuntiTraceLast } = await chrome.storage.local.get("yuntiTraceLast")
+  return { ...status, last: yuntiTraceLast || null }
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  // Handled by the trace-control listener above; the generic session router
+  // would otherwise answer "unknown message" first and win the response race.
+  if (message?.type === "yunti_trace_control") return false
   void sessionManager.handleMessage(message, sender).then(sendResponse, (error) =>
     sendResponse({ ok: false, error: error?.message || String(error) })
   )

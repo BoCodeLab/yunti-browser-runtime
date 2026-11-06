@@ -391,11 +391,24 @@ async function executeTool(tool, args) {
 }
 
 function observePage(args = {}) {
+  const operationId = args._yuntiDiagnostics?.operationId
+  const startedAt = performance.now()
+  let sequence = 0
+  const progress = typeof operationId === "string" ? (stage, counts = {}) => {
+    void sendRuntimeMessage({
+      type: "yunti_tool_progress", operationId, stage, counts,
+      sequence: ++sequence, elapsedMs: performance.now() - startedAt,
+      documentTimeOrigin: performance.timeOrigin,
+    })
+  } : () => {}
+  progress("content_received")
   if (!window.YuntiBrowserRuntimeObserver?.observePage) {
     throw new Error("yunti_observe_page is unavailable because the DOM observer module was not loaded. Refresh the page and try again.")
   }
   window.__YUNTI_BROWSER_SESSION_ID__ = browserSessionId
-  return window.YuntiBrowserRuntimeObserver.observePage(args)
+  const observation = window.YuntiBrowserRuntimeObserver.observePage(args, progress)
+  progress("content_done")
+  return observation
 }
 
 function findElements(args = {}) {

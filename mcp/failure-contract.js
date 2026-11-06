@@ -1,3 +1,5 @@
+import { isReadOnlyTool } from "../lib/tool-policy.js"
+
 export function classifyToolFailure(error, tool = "") {
   const message = error instanceof Error ? error.message : String(error)
   const structured = normalizeBridgeFailure(error)
@@ -88,6 +90,21 @@ export function classifyToolFailure(error, tool = "") {
     }
   }
   if (/timed out/i.test(message)) {
+    // A read that timed out has no business side effect to reconcile: the page
+    // may simply have been busy. Allowing one bounded retry turns a transient
+    // stall from a hard failure into a slowed call. Writes keep the strict
+    // verify-first contract because they may already have committed.
+    if (isReadOnlyTool(tool)) {
+      return {
+        message,
+        code: "YUNTI_TOOL_TIMEOUT",
+        retryable: true,
+        retryBudget: 1,
+        recoveryAction: "verify_state_then_retry_once",
+        resultUncertain: false,
+        detail: `The ${tool} read timed out. Confirm the page is still responsive (for example with yunti_get_page_snapshot), then retry this read once.`,
+      }
+    }
     return {
       message,
       code: "YUNTI_TOOL_TIMEOUT",

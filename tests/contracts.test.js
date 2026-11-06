@@ -6,6 +6,7 @@ import { classifyToolFailure } from "../mcp/failure-contract.js"
 import { toolOk } from "../mcp/json-rpc.js"
 import { BridgeHub } from "../mcp/bridge-hub.js"
 import { handleJsonRpc } from "../mcp/server.js"
+import { BROWSER_CONTROLLER_TOOLS } from "../lib/tool-policy.js"
 
 test("tool arguments reject unknown budgets and invalid nested fields", () => {
   assert.throws(() => validateToolArguments("yunti_evaluate_script", { expression: "1", timeout_ms: 90000 }), /unknown argument.*timeout_ms/)
@@ -168,7 +169,8 @@ test("the browser-controller tool sets in the bridge and the extension agree", a
     const source = readFileSync(join(root, relative), "utf8")
     const match = source.match(new RegExp(`const ${name} = new Set\\(\\[([^\\]]*)\\]`))
     assert.ok(match, `${name} not found in ${relative}`)
-    return match[1].split(",").map((entry) => entry.trim().replace(/^"|"$/g, "")).filter(Boolean).sort()
+    return match[1].split(",").map((entry) => entry.trim().replace(/^"|"$/g, "")).filter(Boolean)
+      .flatMap((entry) => entry === "...POLICY_BROWSER_CONTROLLER_TOOLS" ? [...BROWSER_CONTROLLER_TOOLS] : [entry]).sort()
   }
 
   const bridge = membersOf("mcp/bridge-hub.js", "BROWSER_CONTROLLER_TOOLS")

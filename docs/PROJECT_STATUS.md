@@ -1,5 +1,42 @@
 # Project Status
 
+## GitHub Source Synchronization (2026-11-06, 1.1.0)
+
+The source candidate preserves the existing main history and synchronizes the
+local 1.1.0 runtime, including 79 tools, task sessions, extraction and input
+helpers, video and human trace recording, observation stages and CDP batching.
+This synchronization targets GitHub source only; it does not create a release
+tag, a GitHub Release or an npm publication.
+
+All 42 runtime files under `bin/`, `extension/`, `lib/` and `mcp/` were compared
+with the local installation and matched byte for byte. Source-only preparation
+updates lockfile versions, includes `operation-diagnostics.js` in the extension
+ZIP and its release inventory, adds the existing focused regression tests, and
+updates old test fixtures for the current tool count and CDP attachment result.
+The worker-target fixture now waits for its first worker reply before discovery.
+
+Validation used Node.js 24.16.0 and isolated headless Chromium 153.0.8010.12:
+
+- `YUNTI_E2E=1 YUNTI_E2E_HEADLESS=1 npm run release:check`: passed, including
+  328 tests, zero failures and zero skips. The enabled suites include interaction
+  semantics, UID identity and end-to-end extension/Bridge smoke acceptance.
+- The same gate passed public-document/link checks, version consistency, CLI,
+  configuration and doctor smoke checks, JavaScript syntax, action-result
+  coverage, npm package contents (114 files), and extension ZIP contents
+  (26 files, including the diagnostic module).
+- `node scripts/validate-diagnostics-browser.js`: four fixture checks passed.
+  Normal observation returned content stages and Bridge receipt in 12 ms;
+  injected scan blocking reported `scroll_scan_start` at the original 12-second
+  watchdog. Late responses, concurrent page isolation and user-scoped activity
+  were checked separately.
+
+Local evidence is under `.artifacts/publish-20261106/` and
+`.artifacts/diagnostics/browser-results.json`; generated files and browser
+profiles are excluded from commits. No new 15-minute soak or user business-page
+acceptance was run. These fixture results do not establish the cause of an old
+business-page timeout or guarantee performance on other sites. Historical
+0.2.9 endurance figures below remain scoped to their original checkout.
+
 ## Local Chromium Endurance Acceptance (2026-10-15, 0.2.9)
 
 The current checkout passed the qualifying soak on Chromium 153.0.8010.12

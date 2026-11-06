@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Yunti Browser Runtime",
-  "version": "0.2.9",
+  "version": "1.1.0",
   "description": "Local browser runtime for AI agents through MCP.",
   "permissions": [
     "activeTab",
@@ -11,9 +11,12 @@
     "scripting",
     "storage",
     "tabs",
-    "webRequest"
+    "webRequest",
+    "offscreen",
+    "tabCapture"
   ],
   "host_permissions": [
+    "<all_urls>",
     "https://*/*",
     "http://*/*",
     "http://127.0.0.1/*",
@@ -29,10 +32,42 @@
   },
   "content_scripts": [
     {
-      "matches": ["http://*/*", "https://*/*"],
-      "js": ["dom-observer.js", "content.js"],
-      "css": ["content.css"],
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "dom-observer.js",
+        "content.js"
+      ],
+      "css": [
+        "content.css"
+      ],
       "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "all_frames": true,
+      "match_about_blank": true,
+      "run_at": "document_start",
+      "js": [
+        "cooperation-content.js"
+      ]
+    },
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "all_frames": true,
+      "match_about_blank": true,
+      "run_at": "document_start",
+      "js": [
+        "human-events.js"
+      ]
     }
   ]
 }

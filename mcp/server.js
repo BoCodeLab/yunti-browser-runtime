@@ -10,6 +10,7 @@ import {
   DEFAULT_HOST,
   startBridgeServer,
 } from "./http-server.js"
+import { createOwnerWatch } from "./bridge-owner-watch.js"
 import { jsonRpcErr, jsonRpcOk, toolError, toolOk } from "./json-rpc.js"
 import { forgetLearningMemory, getLearningMemory, rememberLearning } from "./memory.js"
 import { createOperationLedger, describeOperation } from "../lib/operation-ledger.js"
@@ -317,7 +318,7 @@ export async function handleJsonRpc(req, bridge) {
 }
 
 export async function runStdio() {
-  const bridge = RELAY_URL ? { mode: "relay", host: "", port: 0, hub: null } : await startBridgeServer()
+  let bridge = RELAY_URL ? { mode: "relay", host: "", port: 0, hub: null } : await startBridgeServer()
   if (RELAY_URL) {
     console.error(`[yunti-browser-runtime] relay ${RELAY_URL}`)
   } else {
@@ -341,6 +342,29 @@ export async function runStdio() {
     }
   }
   console.error(`[yunti-browser-runtime] stdio concurrency ${MAX_INFLIGHT_REQUESTS}`)
+
+  // In proxy mode the real bridge can belong to another agent process. If that
+  // process dies, this watcher reclaims the port instead of forwarding forever
+  // to a dead endpoint.
+  let ownerWatch = null
+  if (!RELAY_URL && bridge.mode === "proxy") {
+    ownerWatch = createOwnerWatch({
+      host: DEFAULT_HOST,
+      port: bridge.port,
+      bridgeToken: bridge.bridgeToken,
+      startOwner: () => startBridgeServer(),
+      onOwner: (next) => {
+        bridge = next
+        console.error(
+          `[yunti-browser-runtime] reclaimed bridge owner on http://${next.host}:${next.port}`
+        )
+      },
+      onError: (error) => {
+        console.error(`[yunti-browser-runtime] bridge owner watch: ${error?.message || error}`)
+      },
+    })
+    ownerWatch.start()
+  }
 
   const write = (value) => process.stdout.write(`${JSON.stringify(value)}\n`)
   const inflight = new Set()
@@ -379,6 +403,7 @@ export async function runStdio() {
     dispatch(req)
   }
   // Drain outstanding work so in-flight responses are not lost on EOF.
+  ownerWatch?.stop()
   await Promise.allSettled([...inflight])
 }
 

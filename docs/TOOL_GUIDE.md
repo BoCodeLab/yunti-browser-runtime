@@ -432,3 +432,21 @@ state returned alongside it before concluding anything about the page.
 - Use screenshots only when visual proof is needed. Prefer viewport screenshots
   over `fullPage` when sufficient, and summarize safe findings instead of
   storing raw image data in learning memory.
+
+## 1.1 真人示范录制（7）
+
+`yunti_trace_start` / `yunti_trace_status` / `yunti_trace_stop` / `yunti_trace_list` / `yunti_trace_export` / `yunti_trace_digest` / `yunti_trace_step`：录制全部标签的真实操作、每步目标 DOM 子树与截图、原始请求/响应（含请求头与密码值）；digest/step 让 Agent 直接读取录制内容。详见 [真人示范录制](HUMAN_TRACE.md)。
+
+## 1.0 分支新增工具（18）
+
+多 Agent：`yunti_session_start`、`yunti_session_list`、`yunti_session_status`、`yunti_session_stop`、`yunti_borrow_tab`、`yunti_return_tab`。
+
+数据与交互：`yunti_long_screenshot`、`yunti_extract`、`yunti_focus`、`yunti_blur`、`yunti_wheel`、`yunti_range_select`、`yunti_save_observation`、`yunti_step`、`yunti_debug_export`。
+
+平台：`yunti_request_help`、`yunti_session_resume`、`yunti_record_video`。
+
+参数与返回结构以 `yunti_get_tool_usage_hints` 与 `tools/list` 为准；详见 [1.0 分支变更](YUNTI_1_0_CHANGES.md)。
+
+## 观察超时诊断与 CDP 采集
+
+`yunti_observe_page` 的阶段诊断使用 `observe-stages-v1`，可关联同一 `operationId` 的页面扫描、回传和超时信息。普通脚本读取仅按需启用 Page 域；读取控制台时再启用 Runtime/Log，并批量转发事件。队列和事件大小有上限，丢弃数量会在诊断中报告。详见[观察超时诊断](OBSERVE_TIMEOUT_DIAGNOSTICS.md)。

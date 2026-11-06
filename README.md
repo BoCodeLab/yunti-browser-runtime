@@ -8,7 +8,7 @@
 
 [![Release](https://img.shields.io/github/v/release/BoCodeLab/yunti-browser-runtime)](https://github.com/BoCodeLab/yunti-browser-runtime/releases/latest)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22-339933?logo=node.js&logoColor=white)](package.json)
-[![MCP](https://img.shields.io/badge/MCP-54_tools-111111)](docs/TOOL_GUIDE.md)
+[![MCP](https://img.shields.io/badge/MCP-79_tools-111111)](docs/TOOL_GUIDE.md)
 [![License](https://img.shields.io/badge/license-MIT-2ea44f)](LICENSE)
 
 [快速开始](#快速开始) · [更新](#更新) · [交给-agent-安装或更新](#交给-agent-安装或更新) · [安全与隐私](#安全与隐私) · [开发与验证](#开发与验证) · [文档](#文档)
@@ -34,10 +34,10 @@ Agent 可以读取页面、定位元素、填写表单、管理标签页，并�
 ## 当前版本与实测
 
 GitHub 最新发布版为 [v0.2.9](https://github.com/BoCodeLab/yunti-browser-runtime/releases/tag/v0.2.9)。
-本版本提供 54 个工具，包含超长结果分块读取、下载落点与状态报告，以及 UID、
-诊断路由、超时预算和结果完整性修复。升级时请留意新增的 `downloads` 权限。
+当前源码版本为 **1.1.0**，提供 79 个工具（v0.2.9 发布版为 54 个），新增任务会话、表格抽取、长截图、录屏、真人示范录制，以及观察阶段诊断和 CDP 事件批量传输。
+升级扩展时请核对新增权限及 [真人示范录制的数据范围](docs/HUMAN_TRACE.md)。
 
-2026-10-15 对当前工作区源码完成了独立 Chromium 端到端耐久验收：
+以下是 2026-10-15 的 0.2.9 工作区独立 Chromium 耐久验收记录；1.1.0 的本次验证见[项目状态](docs/PROJECT_STATUS.md)：
 
 | 验收项 | 实测结果 |
 | --- | --- |
@@ -50,7 +50,7 @@ GitHub 最新发布版为 [v0.2.9](https://github.com/BoCodeLab/yunti-browser-ru
 | 完整回归 | 305 通过、0 失败、0 跳过 |
 
 测试使用 Chromium 153.0.8010.12、临时 profile、独立 Bridge 和本地模拟页面。
-这些数据对应本次验证的源码，不是所有网站或既有发布 tag 的性能承诺。
+这些历史数据对应当时验证的源码，不代表 1.1.0 或所有网站的性能。
 通过标准和复现方式见[耐久测试](docs/SOAK_TEST.md)，记录见[项目状态](docs/PROJECT_STATUS.md)。
 
 ## 快速开始
@@ -68,6 +68,7 @@ git checkout v0.2.9
 ```
 
 希望跟随开发版时可保留 `main`；发布 tag 提供固定版本。
+当前 1.1.0 源码位于 `main`，尚未创建对应的 GitHub Release；使用它时省略上面的 `git checkout v0.2.9`。
 没有 Git 也可以从 [Releases](https://github.com/BoCodeLab/yunti-browser-runtime/releases)
 下载对应版本的 `Source code (zip)`，解压到固定目录。
 
@@ -203,7 +204,7 @@ flowchart LR
 整个恢复链共享一个预算；可能已完成的写操作先核对状态，再决定下一步。
 Edge 睡眠标签页会尝试有界恢复，Agent 不应默认要求用户刷新、切换标签或重启浏览器。
 
-[查看全部 54 个工具、参数与用例](docs/TOOL_GUIDE.md) ·
+[查看工具、参数与用例](docs/TOOL_GUIDE.md) ·
 [查看 Agent 工作流契约](docs/AGENT_WORKFLOW_CONTRACT.md)
 
 ## 安全与隐私
@@ -304,12 +305,15 @@ doctor 检查的是包、正在运行的 Bridge 和浏览器扩展三处版本�
 | 文档 | 内容 |
 | --- | --- |
 | [安装指南](docs/INSTALL.md) | Agent 接入、配置与故障恢复 |
-| [工具指南](docs/TOOL_GUIDE.md) | 54 个工具、参数、路由与使用示例 |
+| [工具指南](docs/TOOL_GUIDE.md) | 工具、参数、路由与使用示例 |
 | [Agent 工作流](docs/AGENT_WORKFLOW_CONTRACT.md) | 操作、验证、授权与恢复 |
 | [稳定页面句柄](docs/STABLE_PAGE_HANDLE_PLAN.md) | 页面身份与生命周期契约 |
 | [安全说明](docs/SECURITY.md) | 权限、数据处理与边界 |
 | [耐久测试](docs/SOAK_TEST.md) | 本地复现、验收标准与产物 |
 | [0.2.9 发布说明](docs/RELEASE_0_2_9.md) | 版本能力与兼容性变化 |
+| [1.1.0 源码变更](docs/YUNTI_1_0_CHANGES.md) | 会话/借用、长截图/抽取、录屏与协作门禁 |
+| [真人示范录制](docs/HUMAN_TRACE.md) | 全部标签的真实操作 + DOM/截图 + 原始请求/响应（含密码） |
+| [观察超时诊断](docs/OBSERVE_TIMEOUT_DIAGNOSTICS.md) | 阶段、关联标识、CDP 性能路径与验证方式 |
 | [项目状态](docs/PROJECT_STATUS.md) | 实测证据与阶段进展 |
 | [路线图](docs/ROADMAP.md) | 后续计划 |
 | [发布手册](docs/RELEASE.md) | 构建、发布与发布后验证 |

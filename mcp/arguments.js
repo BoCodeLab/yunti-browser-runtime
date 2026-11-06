@@ -42,6 +42,16 @@ export function effectiveToolTimeoutMs(tool, args, timeoutMs) {
 
 export function dispatchBridgeTool(hub, tool, args, timeoutMs) {
   validateToolArguments(tool, args)
-  if (BRIDGE_LOCAL_TOOLS.has(tool) || MEMORY_LOCAL_TOOLS.has(tool) || META_LOCAL_TOOLS.has(tool)) return hub.callBridgeLocalTool(tool, args)
-  return hub.callTool(tool, args, effectiveToolTimeoutMs(tool, args, timeoutMs))
+  const operation = BRIDGE_LOCAL_TOOLS.has(tool) || MEMORY_LOCAL_TOOLS.has(tool) || META_LOCAL_TOOLS.has(tool)
+    ? hub.callBridgeLocalTool(tool, args)
+    : hub.callTool(tool, args, effectiveToolTimeoutMs(tool, args, timeoutMs))
+  // Attach the tool name to the rejection so the HTTP/stdio failure mapper can
+  // apply the read-only retry policy without re-plumbing every call site.
+  if (operation && typeof operation.then === "function") {
+    return operation.catch((error) => {
+      if (error && typeof error === "object" && !error.tool) error.tool = tool
+      throw error
+    })
+  }
+  return operation
 }

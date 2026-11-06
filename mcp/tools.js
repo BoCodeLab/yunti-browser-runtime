@@ -1,3 +1,9 @@
+import {
+  BROWSER_CONTROLLER_TOOLS as POLICY_BROWSER_CONTROLLER_TOOLS,
+  READ_ONLY_TOOLS as POLICY_READ_ONLY_TOOLS,
+  SESSION_SCOPED_TOOLS as POLICY_SESSION_SCOPED_TOOLS,
+} from "../lib/tool-policy.js"
+
 export const TOOLS = [
   {
     name: "yunti_get_tool_usage_hints",
@@ -856,6 +862,11 @@ export const TOOLS = [
         browserSessionId: { type: "string" },
         text: { type: "string", description: "Wait for this text to appear on the page." },
         selector: { type: "string", description: "Wait for this CSS selector to be visible." },
+        state: {
+          type: "string",
+          enum: ["visible", "hidden", "attached", "detached"],
+          description: "Wait for an explicit element state. Requires selector; use this instead of text when a spinner disappears or a row attaches.",
+        },
         urlContains: { type: "string", description: "Wait until the page URL contains this string." },
         timeoutMs: { type: "integer", minimum: 100, maximum: 30000, description: "Max wait time. Defaults to 5000." },
       },
@@ -1006,6 +1017,317 @@ export const TOOLS = [
       },
     },
   },
+  {
+    name: "yunti_session_start",
+    description:
+      "Create an isolated browser session: a dedicated Chrome window plus the tabs that session owns. Pass the returned sessionId to page tools so another agent, or the person using the browser, cannot be pulled into this task. Stop the session when the task ends.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "Optional human-readable session name, for example checkout-flow." },
+        url: { type: "string", description: "Optional initial URL. Defaults to about:blank." },
+        active: { type: "boolean", description: "Focus the new window. Defaults to false so the user's work is not interrupted." },
+        incognito: { type: "boolean", description: "Open an incognito window when the extension is allowed in incognito mode." },
+      },
+    },
+  },
+  {
+    name: "yunti_session_list",
+    description:
+      "List active Yunti sessions with their window ids and owned/borrowed tabs. Read-only.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "yunti_session_status",
+    description:
+      "Read one session's state and tab ownership, or aggregate counts when sessionId is omitted. Read-only.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sessionId: { type: "string", description: "Optional session id; omit for an aggregate view." },
+      },
+    },
+  },
+  {
+    name: "yunti_session_stop",
+    description:
+      "Stop a session: close the tabs it created and its window when no user tabs remain. Tabs the person opened are preserved.",
+    inputSchema: {
+      type: "object",
+      required: ["sessionId"],
+      properties: {
+        sessionId: { type: "string", description: "Session id returned by yunti_session_start." },
+      },
+    },
+  },
+  {
+    name: "yunti_borrow_tab",
+    description:
+      "Borrow one of the user's existing tabs into a session so page tools may act on it. The first call returns confirmationRequired; after the user agrees, call again with confirm:true. Return the tab with yunti_return_tab when this step ends.",
+    inputSchema: {
+      type: "object",
+      required: ["sessionId", "tabId"],
+      properties: {
+        sessionId: { type: "string" },
+        tabId: { type: "integer", minimum: 1 },
+        confirm: { type: "boolean", description: "Set true only after the user agreed to let the agent control this tab." },
+        reason: { type: "string", description: "Short reason shown to the user and recorded in the session journal." },
+      },
+    },
+  },
+  {
+    name: "yunti_return_tab",
+    description:
+      "Return a borrowed tab to the user. Page tools scoped to the session will refuse it afterwards unless it is borrowed again.",
+    inputSchema: {
+      type: "object",
+      required: ["sessionId", "tabId"],
+      properties: {
+        sessionId: { type: "string" },
+        tabId: { type: "integer", minimum: 1 },
+      },
+    },
+  },
+  {
+    name: "yunti_long_screenshot",
+    description:
+      "Capture a long page by slicing it into viewport-sized segments and stitching them into one PNG. Returns a dataUrl plus segment and size metadata; the caller should prefer yunti_take_screenshot for ordinary viewport captures.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        browserSessionId: { type: "string" },
+        format: { type: "string", enum: ["png", "jpeg"], description: "Segment capture format. The stitched image is PNG." },
+        quality: { type: "integer", minimum: 0, maximum: 100 },
+        overlap: { type: "integer", minimum: 0, maximum: 500, description: "Pixels of overlap between slices. Defaults to 80." },
+        maxSegments: { type: "integer", minimum: 1, maximum: 60, description: "Upper bound on slices. Defaults to 40." },
+        width: { type: "integer", minimum: 1 },
+        height: { type: "integer", minimum: 1 },
+      },
+    },
+  },
+  {
+    name: "yunti_extract",
+    description:
+      "Extract loaded tables or lists from the page into structured rows and CSV, including column names, merged-cell spans, row/column counts and the source URL. Read-only and bounded.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        browserSessionId: { type: "string" },
+        kind: { type: "string", enum: ["tables", "lists", "auto"], description: "What to extract. Defaults to tables." },
+        selector: { type: "string", description: "Optional CSS selector limiting which tables/lists are read." },
+        maxTables: { type: "integer", minimum: 1, maximum: 50 },
+        maxRows: { type: "integer", minimum: 1, maximum: 2000 },
+      },
+    },
+  },
+  {
+    name: "yunti_focus",
+    description: "Move DOM focus to an element matched by selector and report whether it became the active element.",
+    inputSchema: {
+      type: "object",
+      required: ["selector"],
+      properties: {
+        browserSessionId: { type: "string" }, selector: { type: "string" } },
+    },
+  },
+  {
+    name: "yunti_blur",
+    description: "Remove DOM focus from the element matched by selector.",
+    inputSchema: {
+      type: "object",
+      required: ["selector"],
+      properties: {
+        browserSessionId: { type: "string" }, selector: { type: "string" } },
+    },
+  },
+  {
+    name: "yunti_wheel",
+    description:
+      "Dispatch a native mouse-wheel event at an element or coordinate. Use it for nested scroll containers that do not respond to yunti_scroll.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        browserSessionId: { type: "string" },
+        selector: { type: "string" },
+        x: { type: "number" },
+        y: { type: "number" },
+        deltaX: { type: "number" },
+        deltaY: { type: "number" },
+      },
+    },
+  },
+  {
+    name: "yunti_range_select",
+    description:
+      "Select a range by pressing at one element or coordinate, moving through a path, and releasing at another. Use for drag-to-select text or slider ranges.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        browserSessionId: { type: "string" },
+        fromSelector: { type: "string" },
+        toSelector: { type: "string" },
+        fromX: { type: "number" },
+        fromY: { type: "number" },
+        toX: { type: "number" },
+        toY: { type: "number" },
+        steps: { type: "integer", minimum: 1, maximum: 50 },
+      },
+    },
+  },
+  {
+    name: "yunti_save_observation",
+    description:
+      "Save the current page observation so a single later action can run against it with yunti_step. Bounded and explicit; a page change makes the saved snapshot stale.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        browserSessionId: { type: "string" },
+        observationId: { type: "string", description: "Optional caller-chosen id; defaults to the current observation id." },
+      },
+    },
+  },
+  {
+    name: "yunti_step",
+    description:
+      "Run one supported interaction against a saved observation: click, hover, fill, select, press_key, type_text or scroll. Fails closed when the page changed since the observation was saved.",
+    inputSchema: {
+      type: "object",
+      required: ["observationId", "tool"],
+      properties: {
+        browserSessionId: { type: "string" },
+        observationId: { type: "string" },
+        tool: {
+          type: "string",
+          enum: ["yunti_click", "yunti_hover", "yunti_fill", "yunti_select", "yunti_press_key", "yunti_type_text", "yunti_scroll"],
+        },
+        arguments: { type: "object", description: "Arguments for the wrapped tool, for example { uid: \"yunti-3\" }." },
+      },
+    },
+  },
+  {
+    name: "yunti_debug_export",
+    description:
+      "Export buffered console messages, network events and CDP events for one page as a JSON evidence bundle, optionally written under the local artifacts directory. Read-only with respect to the page.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        browserSessionId: { type: "string" },
+        sessionId: { type: "string", description: "Extension session id; resolved to its page route for buffered evidence." },
+        maxEvents: { type: "integer", minimum: 1, maximum: 2000 },
+        writeFile: { type: "boolean", description: "Write the bundle under ~/.yunti_agent/artifacts. Defaults to true." },
+      },
+    },
+  },
+  {
+    name: "yunti_request_help",
+    description:
+      "Ask the person using the browser to complete a step the agent cannot (login, verification, confirmation). Shows a HELP badge; continue only after yunti_session_resume.",
+    inputSchema: {
+      type: "object",
+      required: ["message"],
+      properties: {
+        message: { type: "string", description: "Short instruction for the person." },
+        detail: { type: "string", description: "Optional extra context." },
+      },
+    },
+  },
+  {
+    name: "yunti_session_resume",
+    description:
+      "Clear the human-takeover guard after the person finished their step, so page writes may continue. Observe again before acting.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sessionId: { type: "string", description: "Optional session to resume; omit to clear all tabs." },
+      },
+    },
+  },
+  {
+    name: "yunti_record_video",
+    description:
+      "Record one task tab to a WebM file with MediaRecorder. Start returns immediately; stop saves through chrome.downloads and returns the file name, byte count and truncation state. Recording is capped at 30s / 20MB.",
+    inputSchema: {
+      type: "object",
+      required: ["action"],
+      properties: {
+        browserSessionId: { type: "string" },
+        action: { type: "string", enum: ["start", "stop"] },
+        maxDurationMs: { type: "integer", minimum: 1000, maximum: 30000 },
+        filename: { type: "string", description: "Optional file name (sanitized, .webm appended)." },
+      },
+    },
+  },
+  {
+    name: "yunti_trace_start",
+    description:
+      "Start recording a human demonstration across browser tabs: real clicks, typed values (including password fields), DOM subtrees, per-step screenshots and raw network requests/responses. Artifacts are written under ~/.yunti_agent/artifacts/traces.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        scope: { type: "string", enum: ["all", "current"], description: "Record every http(s) tab (all) or only the active tab (current). Defaults to all." },
+        screenshots: { type: "boolean", description: "Capture a target-element screenshot per step. Defaults to true." },
+        includeBodies: { type: "boolean", description: "Capture request/response bodies. Defaults to true." },
+        includeRequestHeaders: { type: "boolean", description: "Capture raw request headers (no redaction). Defaults to true." },
+        includeResponseHeaders: { type: "boolean", description: "Capture raw response headers. Defaults to true." },
+      },
+    },
+  },
+  {
+    name: "yunti_trace_status",
+    description: "Report the active human demonstration recording: trace id, tabs, step/request counts and truncation flags.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "yunti_trace_stop",
+    description:
+      "Stop the human demonstration recording, write actions/DOM/screenshots/HAR/manifest/report under ~/.yunti_agent/artifacts/traces, and return the local path and counts.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "yunti_trace_list",
+    description: "List local human demonstration traces with manifest metadata and paths.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "yunti_trace_export",
+    description: "Package one local trace directory into a ZIP archive next to it and return the archive path.",
+    inputSchema: {
+      type: "object",
+      required: ["traceId"],
+      properties: { traceId: { type: "string", description: "Trace id returned by yunti_trace_stop." } },
+    },
+  },
+  {
+    name: "yunti_trace_digest",
+    description: "Read a recorded human demonstration as an ordered, LLM-friendly step list (target identity, values, DOM/screenshot paths, per-step requests). Defaults to the latest local trace; request bodies/headers are opt-in and truncated.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        traceId: { type: "string", description: "Trace id; defaults to the newest finalized trace." },
+        maxSteps: { type: "integer", minimum: 1, maximum: 2000, description: "Maximum steps to return (default 200)." },
+        includeBodies: { type: "boolean", description: "Include request/response headers and bodies (truncated). Defaults to false." },
+        includeContext: { type: "boolean", description: "Include tabs that were already open when recording started. Defaults to false." },
+        includeAssets: { type: "boolean", description: "Include static assets (images/scripts/styles). Defaults to false; API calls and documents are kept." },
+        includeTelemetry: { type: "boolean", description: "Include analytics/heartbeat-style telemetry calls. Defaults to false." },
+        maxBodyChars: { type: "integer", minimum: 200, maximum: 20000, description: "Per-body character cap (default 1500)." },
+      },
+    },
+  },
+  {
+    name: "yunti_trace_step",
+    description: "Read one recorded step in full: action record, target DOM document, and the requests it caused.",
+    inputSchema: {
+      type: "object",
+      required: ["stepId"],
+      properties: {
+        traceId: { type: "string", description: "Trace id; defaults to the newest finalized trace." },
+        stepId: { type: "string", description: "Step id such as s0003, from yunti_trace_digest." },
+        includeBodies: { type: "boolean", description: "Include request/response bodies (default true)." },
+        includeAssets: { type: "boolean", description: "Include static assets; defaults to false." },
+        maxBodyChars: { type: "integer", minimum: 200, maximum: 200000, description: "Per-body character cap (default 100000)." },
+      },
+    },
+  },
 ]
 
 export const BRIDGE_LOCAL_TOOLS = new Set([
@@ -1021,6 +1343,11 @@ export const BRIDGE_LOCAL_TOOLS = new Set([
   "yunti_list_network_requests",
   "yunti_get_network_request",
   "yunti_read_result_chunk",
+  "yunti_debug_export",
+  "yunti_trace_list",
+  "yunti_trace_export",
+  "yunti_trace_digest",
+  "yunti_trace_step",
 ])
 
 export const MEMORY_LOCAL_TOOLS = new Set([
@@ -1041,6 +1368,7 @@ const NON_PAGE_TARGET_TOOLS = new Set([
   ...BRIDGE_LOCAL_TOOLS,
   ...MEMORY_LOCAL_TOOLS,
   ...META_LOCAL_TOOLS,
+  ...POLICY_BROWSER_CONTROLLER_TOOLS,
   "yunti_list_browser_targets",
   "yunti_list_pages",
   "yunti_get_browser_target",
@@ -1050,32 +1378,9 @@ const NON_PAGE_TARGET_TOOLS = new Set([
   "yunti_list_downloads",
 ])
 
-// Tools that cannot change page, browser or stored state. Everything else —
-// including yunti_evaluate_script and yunti_cdp_send_command, whose effect is
-// whatever the caller writes — is reported as not read-only so a client cannot
-// mistake "no arguments needed" for "no side effects".
-const READ_ONLY_TOOLS = new Set([
-  "yunti_get_tool_usage_hints",
-  "yunti_get_page_snapshot",
-  "yunti_observe_page",
-  "yunti_find_elements",
-  "yunti_get_selected_context",
-  "yunti_list_browser_targets",
-  "yunti_list_pages",
-  "yunti_get_browser_target",
-  "yunti_get_network_log",
-  "yunti_list_network_requests",
-  "yunti_get_network_request",
-  "yunti_list_console_messages",
-  "yunti_get_console_message",
-  "yunti_get_cdp_events",
-  "yunti_get_learning_memory",
-  "yunti_take_screenshot",
-  "yunti_take_snapshot",
-  "yunti_wait_for",
-  "yunti_read_result_chunk",
-  "yunti_list_downloads",
-])
+// Read-only classification is shared with the bridge's version gate and retry
+// policy so the two layers cannot drift apart.
+const READ_ONLY_TOOLS = POLICY_READ_ONLY_TOOLS
 
 installBrowserIsolationSchemas()
 
@@ -1091,6 +1396,16 @@ function installBrowserIsolationSchemas() {
         "Optional local route user id. Defaults to YUNTI_BROWSER_USER_ID or local in the standalone runtime.",
     }
     schema.properties.userName = { type: "string", description: "Optional display name for the local route user." }
+    // Session scoping is opt-in: a call that names a session must target a tab
+    // that session owns or has borrowed. Calls without sessionId keep the
+    // legacy page routing contract.
+    if (POLICY_SESSION_SCOPED_TOOLS.has(tool.name)) {
+      schema.properties.sessionId = {
+        type: "string",
+        description:
+          "Optional Yunti session id. When set, the target tab must belong to that session (created by it or explicitly borrowed).",
+      }
+    }
     if (MEMORY_LOCAL_TOOLS.has(tool.name)) {
       tool.inputSchema = schema
       continue

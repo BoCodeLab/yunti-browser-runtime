@@ -2,6 +2,7 @@ import http from "node:http"
 import { dispatchBridgeTool } from "./arguments.js"
 import { classifyToolFailure } from "./failure-contract.js"
 import { annotateActionStatus } from "./json-rpc.js"
+import { finalizeTrace, writeTraceArtifact } from "./trace-store.js"
 import { readFileSync } from "node:fs"
 import { dirname, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -44,7 +45,10 @@ const PROTECTED_BRIDGE_PATHS = new Set([
   "/extension/result",
   "/extension/network-event",
   "/extension/cdp-event",
+  "/extension/event-batch",
   "/extension/console-event",
+  "/extension/trace-artifact",
+  "/extension/trace-finalize",
   "/console/state",
   "/console/cancel-pending",
   "/mcp/request",
@@ -349,6 +353,20 @@ export async function startBridgeServer({
         return
       }
 
+      if (req.method === "POST" && url.pathname === "/extension/trace-artifact") {
+        const body = await readJson(req)
+        const artifact = writeTraceArtifact(body)
+        sendJson(req, res, 200, artifact, { allowOrigins })
+        return
+      }
+
+      if (req.method === "POST" && url.pathname === "/extension/trace-finalize") {
+        const body = await readJson(req)
+        const finalized = finalizeTrace(body)
+        sendJson(req, res, 200, finalized, { allowOrigins })
+        return
+      }
+
       if (req.method === "GET" && url.pathname === "/extension/poll") {
         const browserSessionId = String(url.searchParams.get("browserSessionId") || "").trim()
         const timeoutMs = Number(url.searchParams.get("timeoutMs") || 25_000)
@@ -389,6 +407,13 @@ export async function startBridgeServer({
         return
       }
 
+      if (req.method === "POST" && url.pathname === "/extension/event-batch") {
+        const body = await readJson(req)
+        const outcome = hub.recordDiagnosticEventBatch(body)
+        sendJson(req, res, outcome.accepted ? 200 : 400, outcome, { allowOrigins })
+        return
+      }
+
       if (req.method === "POST" && url.pathname === "/extension/console-event") {
         const body = await readJson(req)
         const outcome = hub.recordConsoleEvent(body)
@@ -416,7 +441,7 @@ export async function startBridgeServer({
 
       sendJson(req, res, 404, { error: "not found" }, { allowOrigins })
     } catch (error) {
-      const failure = classifyToolFailure(error)
+      const failure = classifyToolFailure(error, error?.tool || "")
       sendJson(req, res, failure.code === "YUNTI_PARAMETER_INVALID" ? 400 : 500, {
         ok: false,
         error: error instanceof Error ? error.message : String(error),

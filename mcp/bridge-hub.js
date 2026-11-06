@@ -1,5 +1,9 @@
 import { createHash, randomUUID } from "node:crypto"
+import { mkdirSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
 import { forgetLearningMemory, getLearningMemory, rememberLearning } from "./memory.js"
+import { buildTraceDigest, exportTrace, latestTrace, listTraces, readTraceStep } from "./trace-store.js"
+import { yuntiHome } from "../lib/runtime-paths.js"
 import {
   clampNumber,
   normalizeCdpEvent,
@@ -9,10 +13,22 @@ import {
   truncateText,
 } from "./redaction.js"
 import { toolUsageHints, BRIDGE_LOCAL_TOOLS } from "./tools.js"
+import {
+  BROWSER_CONTROLLER_TOOLS as POLICY_BROWSER_CONTROLLER_TOOLS,
+  isReadOnlyTool,
+} from "../lib/tool-policy.js"
 
 // Bridge-local tools that address no page. Everything else in
 // BRIDGE_LOCAL_TOOLS is a per-page diagnostic and must resolve a route.
-const BRIDGE_UNROUTED_TOOLS = new Set(["yunti_select_page", "yunti_read_result_chunk"])
+const BRIDGE_UNROUTED_TOOLS = new Set([
+  "yunti_select_page",
+  "yunti_read_result_chunk",
+  "yunti_debug_export",
+  "yunti_trace_list",
+  "yunti_trace_export",
+  "yunti_trace_digest",
+  "yunti_trace_step",
+])
 
 // Bounded hand-off window for oversized results: enough for a few concurrent
 // exports, small enough that a runaway expression cannot pin bridge memory.
@@ -24,17 +40,45 @@ export const CURRENT_EXTENSION_PROTOCOL_VERSION = 1
 const MAX_NETWORK_EVENTS = 1000
 const MAX_CDP_EVENTS = 2000
 const MAX_CONSOLE_MESSAGES = 1000
+const MAX_EVENT_DROP_SESSIONS = 1000
+const MAX_DIAGNOSTIC_BATCH_IDS = 1000
 const MAX_ACTIVITY_EVENTS = 100
 const MAX_MEMORY_ITEMS = 500
 // Page sessions are fanned out from the controller heartbeat only on every Nth
-// poll; their TTL is orders of magnitude larger than one poll cycle.
-const CONTROLLER_PAGE_SWEEP_INTERVAL = 5
+// poll; both the cadence and the TTL are configurable so a deployment with many
+// idle tabs can keep page sessions alive without patching the runtime.
+const CONTROLLER_PAGE_SWEEP_INTERVAL = Math.max(
+  1,
+  Number(process.env.YUNTI_BROWSER_PAGE_SWEEP_INTERVAL || 2)
+)
 export const DEFAULT_SESSION_TTL_MS = Number(
-  process.env.YUNTI_BROWSER_SESSION_TTL_MS || 90_000
+  process.env.YUNTI_BROWSER_SESSION_TTL_MS || 180_000
+)
+// A stale session id is kept briefly so a late retry can be told "this route
+// expired" instead of "unknown session", and so list/health can explain it.
+const STALE_SESSION_TOMBSTONE_MS = Number(
+  process.env.YUNTI_BROWSER_STALE_TOMBSTONE_MS || 30_000
 )
 
 function isoNow(ms = Date.now()) {
   return new Date(ms).toISOString()
+}
+
+function normalizeConsoleMessage(input = {}, id) {
+  return {
+    id,
+    browserSessionId: truncateText(input.browserSessionId || "", 160),
+    tabId: Number.isFinite(Number(input.tabId)) ? Number(input.tabId) : null,
+    level: ["error", "warning", "info", "debug", "log", "verbose"].includes(input.level) ? input.level : "log",
+    text: redactLikelySensitiveText(input.text || "", 2000),
+    source: ["console-api", "javascript", "network", "other"].includes(input.source) ? input.source : "other",
+    url: input.url ? sanitizeUrl(input.url) : "",
+    lineNumber: Number.isFinite(Number(input.lineNumber)) ? Number(input.lineNumber) : null,
+    columnNumber: Number.isFinite(Number(input.columnNumber)) ? Number(input.columnNumber) : null,
+    stackTrace: input.stackTrace ? redactLikelySensitiveText(input.stackTrace, 4000) : "",
+    args: Array.isArray(input.args) ? input.args.slice(0, 20).map((a) => redactLikelySensitiveText(a, 500)) : [],
+    timestamp: input.timestamp || new Date().toISOString(),
+  }
 }
 
 export function sessionRecoveryHint() {
@@ -145,14 +189,7 @@ function controllerLiveTabIds(session) {
     : null
 }
 
-const BROWSER_CONTROLLER_TOOLS = new Set([
-  "yunti_list_browser_targets",
-  "yunti_list_pages",
-  "yunti_get_browser_target",
-  "yunti_cdp_send_command",
-  "yunti_new_page",
-  "yunti_list_downloads",
-])
+const BROWSER_CONTROLLER_TOOLS = new Set([...POLICY_BROWSER_CONTROLLER_TOOLS])
 
 // Browser-level and raw-CDP tools have no single page to bind, so a page handle
 // is not meaningful for them.
@@ -219,6 +256,8 @@ function summarizeFailure(structured) {
   const summary = { type: "failure", ok: false }
   if (structured.code) summary.code = redactLikelySensitiveText(structured.code, 120)
   if (structured.action) summary.action = redactLikelySensitiveText(structured.action, 120)
+  const diagnostics = summarizeOperationDiagnostics(structured.diagnostics)
+  if (diagnostics) summary.diagnostics = diagnostics
   if (structured.nextStepHint) {
     summary.nextStepHint = redactLikelySensitiveText(structured.nextStepHint, 240)
   }
@@ -236,10 +275,36 @@ function summarizeObject(value) {
   if (typeof value.ok === "boolean") summary.ok = value.ok
   if (typeof value.code === "string") summary.code = redactLikelySensitiveText(value.code, 120)
   if (typeof value.action === "string") summary.action = redactLikelySensitiveText(value.action, 120)
+  const diagnostics = summarizeOperationDiagnostics(value.diagnostics)
+  if (diagnostics) summary.diagnostics = diagnostics
   if (typeof value.nextStepHint === "string") {
     summary.nextStepHint = redactLikelySensitiveText(value.nextStepHint, 240)
   }
   return summary
+}
+
+function summarizeOperationDiagnostics(input) {
+  if (input?.diagnosticsVersion !== "observe-stages-v1") return undefined
+  const out = { diagnosticsVersion: input.diagnosticsVersion }
+  for (const key of ["operationId", "lastStage", "bridgeAcceptedAt", "phase"]) {
+    if (typeof input[key] === "string" && /^[a-zA-Z0-9_.:-]{1,100}$/.test(input[key])) out[key] = input[key]
+  }
+  for (const key of ["elapsedMs", "lastProgressAgeMs", "documentTimeOrigin", "queuedMs", "executedMs", "effectiveTimeoutMs"]) {
+    if (typeof input[key] === "number" && Number.isFinite(input[key]) && input[key] >= 0) out[key] = input[key]
+  }
+  out.stages = (Array.isArray(input.stages) ? input.stages : []).slice(0, 24).map((entry) => {
+    const stage = typeof entry?.stage === "string" && /^[a-z_]{1,40}$/.test(entry.stage) ? entry.stage : "unknown"
+    const result = { stage, source: entry?.source === "content" ? "content" : "background" }
+    for (const key of ["elapsedMs", "sourceElapsedMs", "durationMs"]) {
+      if (typeof entry?.[key] === "number" && Number.isFinite(entry[key]) && entry[key] >= 0) result[key] = entry[key]
+    }
+    return result
+  })
+  out.counts = {}
+  for (const key of ["candidateCount", "returnedElements", "scrollCandidateCount", "scrollableCount"]) {
+    if (Number.isSafeInteger(input.counts?.[key]) && input.counts[key] >= 0) out.counts[key] = input.counts[key]
+  }
+  return out
 }
 
 function summarizeSession(session, activeSessionId) {
@@ -291,10 +356,14 @@ export class BridgeHub {
     expectedProtocolVersion = null,
   } = {}) {
     this.sessions = new Map()
+    // Recently expired session ids: bounded tombstones for late retries.
+    this.staleSessions = new Map()
     this.pendingRequests = new Map()
     this.networkEvents = []
     this.cdpEvents = []
     this.consoleMessages = []
+    this.cdpEventDrops = new Map()
+    this.diagnosticBatchIds = new Set()
     this.activityEvents = []
     this.resultHandoffs = new Map()
     this.resultHandoffSeq = 0
@@ -410,7 +479,7 @@ export class BridgeHub {
     )
   }
 
-  assertUserExtensionCompatibility(userId) {
+  assertUserExtensionCompatibility(userId, { readOnly = false } = {}) {
     const controllers = this.controllerSessionsForUser(userId)
     const sessions = controllers.length
       ? controllers
@@ -418,8 +487,12 @@ export class BridgeHub {
           (session) => normalizeRouteUserId(session.meta?.userId) === userId
         )
     const compatibility = this.compatibilitySummary(sessions)
-    if (!compatibility.ok) throw this.incompatibleExtensionError(compatibility)
-    return compatibility
+    // A version skew used to fail every call, including reads, which turned an
+    // upgrade into a total outage. Reads now degrade with a warning so an agent
+    // can still inspect the page (and the person can reload the extension);
+    // writes stay blocked because their contract may have changed.
+    if (!compatibility.ok && !readOnly) throw this.incompatibleExtensionError(compatibility)
+    return { ...compatibility, degraded: !compatibility.ok }
   }
 
   recordActivity(input = {}) {
@@ -428,7 +501,10 @@ export class BridgeHub {
       timestamp: new Date().toISOString(),
       type: redactLikelySensitiveText(input.type || "event", 80),
       tool: input.tool ? redactLikelySensitiveText(input.tool, 120) : "",
-      browserSessionId: input.browserSessionId ? redactLikelySensitiveText(input.browserSessionId, 160) : "",
+      // Match internal identities before redacting the public presentation.
+      browserSessionId: String(input.browserSessionId || "").slice(0, 160),
+      userId: normalizeRouteUserId(input.userId || this.sessions.get(input.browserSessionId)?.meta?.userId),
+      operationId: String(input.operationId || "").slice(0, 100),
       status: input.status ? redactLikelySensitiveText(input.status, 80) : "",
       message: input.message ? redactLikelySensitiveText(input.message, 300) : "",
       summary: input.summary && typeof input.summary === "object" ? input.summary : undefined,
@@ -493,6 +569,7 @@ export class BridgeHub {
     const liveTabs = Array.isArray(controllerSession?.meta?.liveTabIds)
       ? new Set(controllerSession.meta.liveTabIds.map(normalizeTabId).filter(Boolean))
       : null
+    const inventoryCapturedAt = Date.parse(controllerSession?.meta?.inventoryCapturedAt || "")
     const staleSessionIds = []
     let refreshed = 0
     for (const session of this.sessions.values()) {
@@ -505,8 +582,15 @@ export class BridgeHub {
       if (!belongsToController) continue
       const tabId = normalizeTabId(session.meta?.tabId)
       if (liveTabs && tabId && !liveTabs.has(tabId)) {
-        staleSessionIds.push(session.browserSessionId)
-        continue
+        const pageRegisteredAt = Date.parse(session.meta?.registeredAt || "")
+        if (
+          !Number.isFinite(inventoryCapturedAt) ||
+          !Number.isFinite(pageRegisteredAt) ||
+          inventoryCapturedAt >= pageRegisteredAt
+        ) {
+          staleSessionIds.push(session.browserSessionId)
+          continue
+        }
       }
       this.refreshSession(session, now, {
         heartbeatSource: "browser_controller",
@@ -529,6 +613,17 @@ export class BridgeHub {
       staleReason: reason,
       staleAt: isoNow(),
     }
+    // Keep a short tombstone for page sessions so a late retry or a diagnostics
+    // call can explain "this route expired" instead of "unknown session".
+    if (!isBrowserControllerSession(session)) {
+      this.staleSessions.set(browserSessionId, {
+        browserSessionId,
+        reason,
+        staleAt: Date.now(),
+        meta: session.meta,
+      })
+      this.pruneStaleTombstones()
+    }
     this.sessions.delete(browserSessionId)
     if (this.activeSessionId === browserSessionId) this.activeSessionId = null
     for (const [userId, activeSessionId] of this.activeSessionByUser.entries()) {
@@ -541,13 +636,33 @@ export class BridgeHub {
     this.recordActivity({
       type: "stale-session",
       browserSessionId,
+      userId: session.meta.userId,
       status: "stale",
       message: reason,
     })
     return session.meta
   }
 
+  pruneStaleTombstones(now = Date.now()) {
+    for (const [browserSessionId, tombstone] of this.staleSessions.entries()) {
+      if (now - tombstone.staleAt > STALE_SESSION_TOMBSTONE_MS) {
+        this.staleSessions.delete(browserSessionId)
+      }
+    }
+  }
+
+  getStaleSession(browserSessionId) {
+    const tombstone = this.staleSessions.get(String(browserSessionId || ""))
+    if (!tombstone) return null
+    if (Date.now() - tombstone.staleAt > STALE_SESSION_TOMBSTONE_MS) {
+      this.staleSessions.delete(String(browserSessionId || ""))
+      return null
+    }
+    return { ...tombstone }
+  }
+
   cleanupExpiredSessions(now = Date.now()) {
+    this.pruneStaleTombstones(now)
     const expired = []
     for (const [browserSessionId, session] of this.sessions.entries()) {
       if (session.expiresAt && session.expiresAt <= now) {
@@ -833,14 +948,20 @@ export class BridgeHub {
     explicitControllerId = "",
     requestedTabId = null,
     requestedBrowserInstanceId = "",
+    allowIncompatible = false,
   } = {}) {
     const allControllers = this.controllerSessionsForUser(userId)
     if (!allControllers.length) return null
-    const compatibleControllers = allControllers.filter(
+    let compatibleControllers = allControllers.filter(
       (session) => this.sessionCompatibility(session).ok
     )
     if (!compatibleControllers.length) {
-      throw this.incompatibleExtensionError(this.compatibilitySummary(allControllers))
+      // Read-only degradation path: keep routing to the old extension so an
+      // agent can inspect state while the user reloads it.
+      if (!allowIncompatible) {
+        throw this.incompatibleExtensionError(this.compatibilitySummary(allControllers))
+      }
+      compatibleControllers = allControllers
     }
     if (explicitControllerId) {
       const explicit = allControllers.find(
@@ -935,13 +1056,13 @@ export class BridgeHub {
     return { ok: true, controller, liveTabIds }
   }
 
-  resolveToolRoute(args, tool = "") {
+  resolveToolRoute(args, tool = "", { readOnly = false } = {}) {
     this.cleanupExpiredSessions()
     const userId =
       args && typeof args === "object" && !Array.isArray(args)
         ? requireRouteUserId(args, "Yunti browser session routing")
         : requireRouteUserId({}, "Yunti browser session routing")
-    const explicit =
+    let explicit =
       args && typeof args === "object" && !Array.isArray(args)
         ? String(args.browserSessionId || "").trim()
         : ""
@@ -950,6 +1071,59 @@ export class BridgeHub {
       tabIdFromTargetId(args?.targetId) ||
       tabIdFromTargetId(args?.params?.targetId)
     const requestedBrowserInstanceId = String(args?.browserInstanceId || "").trim()
+    // A caller that owns an extension session knows only sessionId. Resolve it
+    // to the page route the extension registered for that session so page tools
+    // do not drift to whatever tab happens to be the controller's default.
+    const requestedSessionId = String(args?.sessionId || "").trim()
+    // Session lifecycle/controller tools are browser-level; only page tools need
+    // a sessionId to resolve to the page route the extension registered.
+    if (requestedSessionId && !BROWSER_CONTROLLER_TOOLS.has(tool)) {
+      const ownedPages = [...this.sessions.values()].filter(
+        (session) =>
+          !isBrowserControllerSession(session) &&
+          normalizeRouteUserId(session.meta?.userId) === userId &&
+          String(session.meta?.sessionId || "") === requestedSessionId
+      )
+      if (!ownedPages.length) {
+        const error = new Error(
+          `YUNTI_SESSION_ROUTE_NOT_REGISTERED: session ${requestedSessionId} has no registered page route yet. Wait for the tab to register, or pass browserSessionId/pageHandleId explicitly. retryable=true retryBudget=1 recoveryAction=list_targets_then_retry`
+        )
+        error.structuredFailure = {
+          code: "YUNTI_SESSION_ROUTE_NOT_REGISTERED",
+          retryable: true,
+          retryBudget: 1,
+          recoveryAction: "list_targets_then_retry",
+          resultUncertain: false,
+          recoverable: true,
+        }
+        throw error
+      }
+      let candidates = ownedPages
+      if (requestedTabId) {
+        candidates = ownedPages.filter(
+          (session) => normalizeTabId(session.meta?.tabId) === requestedTabId
+        )
+        if (!candidates.length) {
+          const error = new Error(
+            `YUNTI_SESSION_TAB_NOT_OWNED: tab ${requestedTabId} is not registered for session ${requestedSessionId}. retryable=false retryBudget=0`
+          )
+          error.structuredFailure = {
+            code: "YUNTI_SESSION_TAB_NOT_OWNED",
+            retryable: false,
+            retryBudget: 0,
+            recoveryAction: "list_targets_then_select_owned_tab",
+            resultUncertain: false,
+          }
+          throw error
+        }
+      }
+      candidates.sort(
+        (left, right) =>
+          Date.parse(right.meta?.updatedAt || right.updatedAt || 0) -
+          Date.parse(left.meta?.updatedAt || left.updatedAt || 0)
+      )
+      explicit = explicit || candidates[0].browserSessionId
+    }
     const rawHandle = String(args?.pageHandleId || "").trim()
     const parsedHandle = rawHandle ? parsePageHandleId(rawHandle) : null
     if (rawHandle && !parsedHandle) {
@@ -1040,6 +1214,7 @@ export class BridgeHub {
         : null,
       explicitControllerId: inferredControllerId,
       requestedTabId,
+      allowIncompatible: readOnly,
       requestedBrowserInstanceId,
     })
     const controllerSessionId = controllerSession?.browserSessionId || ""
@@ -1161,6 +1336,7 @@ export class BridgeHub {
       pageSession: session,
       requestedTabId: requestedTabId || normalizeTabId(session.meta?.tabId),
       requestedBrowserInstanceId,
+      allowIncompatible: readOnly,
     })
     if (supportsControllerPageRouting(activeController)) {
       return {
@@ -1187,7 +1363,17 @@ export class BridgeHub {
 
   async callTool(tool, args = {}, timeoutMs = DEFAULT_TOOL_TIMEOUT_MS) {
     const routeUserId = requireRouteUserId(args, tool || "Yunti browser tool")
-    this.assertUserExtensionCompatibility(routeUserId)
+    const readOnly = isReadOnlyTool(tool)
+    const compatibility = this.assertUserExtensionCompatibility(routeUserId, { readOnly })
+    if (compatibility.degraded) {
+      this.recordActivity({
+        type: "degraded-compatibility",
+        userId: routeUserId,
+        tool,
+        status: "read-only",
+        message: this.incompatibleExtensionError(compatibility).message,
+      })
+    }
     const hasExplicitRoute = Boolean(String(args?.browserSessionId || "").trim())
     if (
       !hasExplicitRoute &&
@@ -1258,7 +1444,7 @@ export class BridgeHub {
         }
       }
     }
-    const route = this.resolveToolRoute(args, tool)
+    const route = this.resolveToolRoute(args, tool, { readOnly })
     const browserSessionId = route.logicalSessionId
     const transportSessionId = route.transportSessionId
     const session = this.sessions.get(transportSessionId)
@@ -1287,6 +1473,8 @@ export class BridgeHub {
         session.queue = session.queue.filter((request) => request.id !== requestId)
         this.recordActivity({
           type: "tool-result",
+          operationId: requestId,
+          userId: routeUserId,
           tool,
           browserSessionId,
           status: "timeout",
@@ -1300,6 +1488,7 @@ export class BridgeHub {
         timer,
         browserSessionId,
         transportSessionId,
+        userId: routeUserId,
         tool,
       })
     })
@@ -1312,6 +1501,8 @@ export class BridgeHub {
     }
     this.recordActivity({
       type: "tool-request",
+      operationId: requestId,
+      userId: routeUserId,
       tool,
       browserSessionId,
       status: poller ? "sent" : "queued",
@@ -1347,6 +1538,59 @@ export class BridgeHub {
       this.cdpEvents.splice(0, this.cdpEvents.length - MAX_CDP_EVENTS)
     }
     return { accepted: true, event }
+  }
+
+  recordDiagnosticEventBatch(input = {}) {
+    this.cleanupExpiredSessions()
+    const events = Array.isArray(input.events) ? input.events : []
+    if (events.length > 50) return { accepted: false, error: "event batch exceeds 50 entries" }
+    const batchId = truncateText(input.batchId || "", 120)
+    if (batchId && this.diagnosticBatchIds.has(batchId)) {
+      return { accepted: true, duplicate: true, acceptedCdp: 0, acceptedConsole: 0, rejected: 0 }
+    }
+    let acceptedCdp = 0
+    let acceptedConsole = 0
+    let rejected = 0
+
+    for (const [browserSessionId, rawCount] of Object.entries(input.droppedBySession || {})) {
+      const count = Number(rawCount)
+      if (!browserSessionId || !Number.isFinite(count) || count < 1 || !this.sessions.has(browserSessionId)) continue
+      this.cdpEventDrops.set(browserSessionId, (this.cdpEventDrops.get(browserSessionId) || 0) + Math.floor(count))
+    }
+    while (this.cdpEventDrops.size > MAX_EVENT_DROP_SESSIONS) {
+      this.cdpEventDrops.delete(this.cdpEventDrops.keys().next().value)
+    }
+
+    for (const item of events) {
+      if (item?.cdpEvent) {
+        const raw = item.cdpEvent
+        const event = normalizeCdpEvent(raw, this.nextCdpEventId++)
+        if (!event.browserSessionId || !event.method || !this.sessions.has(event.browserSessionId)) {
+          rejected += 1
+        } else {
+          this.cdpEvents.push(event)
+          acceptedCdp += 1
+        }
+      }
+      if (item?.consoleEvent) {
+        const event = normalizeConsoleMessage(item.consoleEvent, this.nextConsoleMsgId++)
+        if (!event.browserSessionId || !this.sessions.has(event.browserSessionId)) {
+          rejected += 1
+        } else {
+          this.consoleMessages.push(event)
+          acceptedConsole += 1
+        }
+      }
+    }
+    if (this.cdpEvents.length > MAX_CDP_EVENTS) this.cdpEvents.splice(0, this.cdpEvents.length - MAX_CDP_EVENTS)
+    if (this.consoleMessages.length > MAX_CONSOLE_MESSAGES) this.consoleMessages.splice(0, this.consoleMessages.length - MAX_CONSOLE_MESSAGES)
+    if (batchId && rejected === 0) {
+      this.diagnosticBatchIds.add(batchId)
+      while (this.diagnosticBatchIds.size > MAX_DIAGNOSTIC_BATCH_IDS) {
+        this.diagnosticBatchIds.delete(this.diagnosticBatchIds.values().next().value)
+      }
+    }
+    return { accepted: rejected === 0, acceptedCdp, acceptedConsole, rejected }
   }
 
   listNetworkEvents(args = {}) {
@@ -1413,7 +1657,7 @@ export class BridgeHub {
     if (method) events = events.filter((event) => event.method === method)
     const total = events.length
     events = events.slice(-limit)
-    return { events, total, returned: events.length }
+    return { events, total, returned: events.length, droppedEvents: this.droppedEventCount(browserSessionIds) }
   }
 
   clearCdpEvents(args = {}) {
@@ -1433,20 +1677,7 @@ export class BridgeHub {
 
   recordConsoleEvent(input) {
     this.cleanupExpiredSessions()
-    const event = {
-      id: this.nextConsoleMsgId++,
-      browserSessionId: truncateText(input.browserSessionId || "", 160),
-      tabId: Number.isFinite(Number(input.tabId)) ? Number(input.tabId) : null,
-      level: ["error", "warning", "info", "debug", "log", "verbose"].includes(input.level) ? input.level : "log",
-      text: redactLikelySensitiveText(input.text || "", 2000),
-      source: ["console-api", "javascript", "network", "other"].includes(input.source) ? input.source : "other",
-      url: input.url ? sanitizeUrl(input.url) : "",
-      lineNumber: Number.isFinite(Number(input.lineNumber)) ? Number(input.lineNumber) : null,
-      columnNumber: Number.isFinite(Number(input.columnNumber)) ? Number(input.columnNumber) : null,
-      stackTrace: input.stackTrace ? redactLikelySensitiveText(input.stackTrace, 4000) : "",
-      args: Array.isArray(input.args) ? input.args.slice(0, 20).map(a => redactLikelySensitiveText(a, 500)) : [],
-      timestamp: input.timestamp || new Date().toISOString(),
-    }
+    const event = normalizeConsoleMessage(input, this.nextConsoleMsgId++)
     if (!event.browserSessionId) return { accepted: false, error: "browserSessionId is required" }
     if (!this.getLiveSession(event.browserSessionId)) {
       return { accepted: false, error: staleSessionError(event.browserSessionId).message }
@@ -1476,7 +1707,7 @@ export class BridgeHub {
     if (source) events = events.filter(e => e.source === source)
     const total = events.length
     events = events.slice(-limit).reverse()
-    return { events, total, returned: events.length }
+    return { events, total, returned: events.length, droppedEvents: this.droppedEventCount(browserSessionIds) }
   }
 
   getConsoleMessage(args = {}) {
@@ -1525,12 +1756,41 @@ export class BridgeHub {
         routeSource = args.browserSessionId ? "explicit" : "active"
       }
     }
+    const captureInitialization = tool === "yunti_list_console_messages"
+      ? await this.ensureConsoleCapture(args)
+      : null
     const result = await this.executeBridgeLocalTool(tool, args)
-    return diagnostic ? { ...result, effectiveRoute, routeSource } : result
+    const withCapture = captureInitialization
+      ? { ...result, captureInitialization }
+      : result
+    return diagnostic ? { ...withCapture, effectiveRoute, routeSource } : withCapture
   }
 
-  async executeBridgeLocalTool(tool, args = {}) {
-    switch (tool) {
+  async ensureConsoleCapture(args = {}) {
+    const userId = requireRouteUserId(args, "yunti_list_console_messages")
+    const browserSessionIds = args.allSessions
+      ? this.sessionIdsForUser(userId)
+      : new Set([this.resolveSessionId(args)])
+    const pages = [...browserSessionIds]
+      .map((id) => this.getLiveSession(id))
+      .filter((session) => session && !isBrowserControllerSession(session))
+    const outcomes = await Promise.allSettled(pages.map((session) => this.callTool(
+      "yunti_enable_console_capture",
+      { userId, browserSessionId: session.browserSessionId, tabId: session.meta.tabId },
+      12_000
+    )))
+    const failure = outcomes.find((outcome) => outcome.status === "rejected")
+    if (failure) throw failure.reason
+    return { enabledPages: outcomes.length }
+  }
+
+  droppedEventCount(browserSessionIds) {
+    let count = 0
+    for (const id of browserSessionIds) count += this.cdpEventDrops.get(id) || 0
+    return count
+  }
+
+  async executeBridgeLocalTool(tool, args = {}) {    switch (tool) {
       case "yunti_select_page":
         return this.selectPage(String(args.browserSessionId || ""), args)
       case "yunti_read_result_chunk":
@@ -1562,9 +1822,74 @@ export class BridgeHub {
         return forgetLearningMemory(args)
       case "yunti_get_tool_usage_hints":
         return toolUsageHints(args)
+      case "yunti_debug_export":
+        return this.exportDebugEvidence(args)
+      case "yunti_trace_list":
+        return { ok: true, traces: listTraces() }
+      case "yunti_trace_export":
+        return exportTrace(String(args.traceId || ""))
+      case "yunti_trace_digest":
+        return buildTraceDigest(args.traceId || latestTrace()?.traceId || "", args)
+      case "yunti_trace_step":
+        return readTraceStep(args.traceId || latestTrace()?.traceId || "", args.stepId, args)
       default:
         throw new Error(`unknown bridge-local tool: ${tool}`)
     }
+  }
+
+  // Export the buffered console/network/CDP evidence for one page as a JSON
+  // bundle. The page is untouched; the optional artifact write lands under the
+  // runtime home so an agent can hand the file to a human instead of pasting
+  // thousands of events into the conversation.
+  exportDebugEvidence(args = {}) {
+    const maxEvents = Math.max(1, Math.min(2000, Number(args.maxEvents) || 500))
+    const requestedSessionId = String(args.sessionId || "").trim()
+    let browserSessionId = String(args.browserSessionId || "").trim()
+    // A caller knows the extension sessionId; map it to the page browser session
+    // the bridge buffers events under.
+    if (!browserSessionId && requestedSessionId) {
+      for (const session of this.sessions.values()) {
+        if (session.meta?.sessionId === requestedSessionId) {
+          browserSessionId = session.browserSessionId
+          break
+        }
+      }
+    }
+    const userId = requireRouteUserId(args, "yunti_debug_export")
+    const belongs = (record) =>
+      !browserSessionId || String(record?.browserSessionId || "") === browserSessionId
+    const consoleMessages = this.consoleMessages.filter(belongs).slice(-maxEvents)
+    const networkEvents = this.networkEvents.filter(belongs).slice(-maxEvents)
+    const cdpEvents = this.cdpEvents.filter(belongs).slice(-maxEvents)
+    const bundle = {
+      ok: true,
+      generatedAt: isoNow(),
+      runtimeVersion: this.runtimeVersion || null,
+      userId,
+      browserSessionId: browserSessionId || null,
+      counts: {
+        console: consoleMessages.length,
+        network: networkEvents.length,
+        cdp: cdpEvents.length,
+      },
+      console: consoleMessages,
+      network: networkEvents,
+      cdp: cdpEvents,
+    }
+    let filePath = null
+    if (args.writeFile !== false) {
+      try {
+        const directory = join(yuntiHome(), "artifacts")
+        mkdirSync(directory, { recursive: true })
+        const safeId = String(browserSessionId || "local").replace(/[^a-zA-Z0-9_.-]/g, "_").slice(0, 80)
+        filePath = join(directory, `debug-${safeId}-${Date.now()}.json`)
+        writeFileSync(filePath, JSON.stringify(bundle, null, 2), "utf8")
+      } catch {
+        // A read-only runtime home must not turn evidence export into a failure.
+        filePath = null
+      }
+    }
+    return { ...bundle, path: filePath }
   }
 
   async poll(browserSessionId, timeoutMs = 25_000, signal = null) {
@@ -1693,6 +2018,9 @@ export class BridgeHub {
     clearTimeout(pending.timer)
     this.pendingRequests.delete(requestId)
     if (ok) {
+      if (result?.diagnostics?.operationId === requestId) {
+        result = { ...result, diagnostics: { ...result.diagnostics, bridgeAcceptedAt: isoNow() } }
+      }
       const controller = this.sessions.get(pending.transportSessionId)
       if (isBrowserControllerSession(controller) && ["yunti_list_browser_targets", "yunti_list_pages"].includes(pending.tool) && Array.isArray(result?.pages)) {
         this.refreshSession(controller, Date.now(), {
@@ -1703,6 +2031,8 @@ export class BridgeHub {
       }
       this.recordActivity({
         type: "tool-result",
+        operationId: requestId,
+        userId: pending.userId,
         tool: pending.tool,
         browserSessionId: pending.browserSessionId,
         status: "ok",
@@ -1712,8 +2042,13 @@ export class BridgeHub {
     } else {
       const message = error || "Browser tool failed"
       const structured = normalizeStructuredFailure(failure)
+      if (structured?.diagnostics?.operationId === requestId) {
+        structured.diagnostics = { ...structured.diagnostics, bridgeAcceptedAt: isoNow() }
+      }
       this.recordActivity({
         type: "tool-result",
+        operationId: requestId,
+        userId: pending.userId,
         tool: pending.tool,
         browserSessionId: pending.browserSessionId,
         status: "error",
@@ -1756,6 +2091,7 @@ export class BridgeHub {
         }
         this.recordActivity({
           type: "tool-result",
+          operationId: item.id,
           tool: item.tool,
           browserSessionId: session.browserSessionId,
           status: "cancelled",
@@ -1774,6 +2110,8 @@ export class BridgeHub {
       pendingCancelled += 1
       this.recordActivity({
         type: "tool-result",
+        operationId: requestId,
+        userId: pending.userId,
         tool: pending.tool,
         browserSessionId: pending.browserSessionId,
         status: "cancelled",
@@ -1826,6 +2164,7 @@ export class BridgeHub {
       name: "yunti-browser-runtime-console",
       generatedAt: new Date().toISOString(),
       runtime: {
+        diagnosticsVersion: "observe-stages-v1",
         version: redactLikelySensitiveText(args.runtimeVersion || "", 80),
         expectedExtensionVersion: redactLikelySensitiveText(args.expectedExtensionVersion || "", 80),
         expectedProtocolVersion: this.expectedProtocolVersion,
@@ -1845,12 +2184,19 @@ export class BridgeHub {
         networkEvents: this.networkEvents.filter((event) => browserSessionIds.has(event.browserSessionId)).length,
         consoleMessages: this.consoleMessages.filter((event) => browserSessionIds.has(event.browserSessionId)).length,
         cdpEvents: this.cdpEvents.filter((event) => browserSessionIds.has(event.browserSessionId)).length,
+        droppedDiagnosticEvents: this.droppedEventCount(browserSessionIds),
         activityEvents: this.activityEvents.length,
       },
       recentActivity: this.activityEvents
-        .filter((event) => !event.browserSessionId || browserSessionIds.has(event.browserSessionId))
+        .filter((event) => !userId || event.userId === userId)
         .slice(-30)
-        .reverse(),
+        .reverse()
+        .map((event) => ({
+          ...event,
+          userId: redactLikelySensitiveText(event.userId, 120),
+          browserSessionId: redactLikelySensitiveText(event.browserSessionId, 160),
+          routeFingerprint: event.browserSessionId ? createHash("sha256").update(event.browserSessionId).digest("hex").slice(0, 16) : "",
+        })),
       warnings: consoleWarnings(sessions, {
         expectedExtensionVersion: args.expectedExtensionVersion,
         expectedProtocolVersion: this.expectedProtocolVersion,
