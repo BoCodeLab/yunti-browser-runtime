@@ -439,6 +439,7 @@ function checkPackageContents() {
     "mcp/server.js",
     "mcp/http-server.js",
     "mcp/bridge-hub.js",
+    "mcp/route-policy.js",
     "mcp/tools.js",
     "extension/manifest.json",
     "extension/background.js",

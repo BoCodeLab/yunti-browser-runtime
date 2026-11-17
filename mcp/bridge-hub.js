@@ -12,23 +12,12 @@ import {
   redactLikelySensitiveText,
   truncateText,
 } from "./redaction.js"
-import { toolUsageHints, BRIDGE_LOCAL_TOOLS } from "./tools.js"
+import { toolUsageHints, BRIDGE_LOCAL_TOOLS, BRIDGE_UNROUTED_TOOLS } from "./tools.js"
+import { enforceRequiredRoute } from "./route-policy.js"
 import {
   BROWSER_CONTROLLER_TOOLS as POLICY_BROWSER_CONTROLLER_TOOLS,
   isReadOnlyTool,
 } from "../lib/tool-policy.js"
-
-// Bridge-local tools that address no page. Everything else in
-// BRIDGE_LOCAL_TOOLS is a per-page diagnostic and must resolve a route.
-const BRIDGE_UNROUTED_TOOLS = new Set([
-  "yunti_select_page",
-  "yunti_read_result_chunk",
-  "yunti_debug_export",
-  "yunti_trace_list",
-  "yunti_trace_export",
-  "yunti_trace_digest",
-  "yunti_trace_step",
-])
 
 // Bounded hand-off window for oversized results: enough for a few concurrent
 // exports, small enough that a runaway expression cannot pin bridge memory.
@@ -1444,6 +1433,7 @@ export class BridgeHub {
         }
       }
     }
+    enforceRequiredRoute(tool, args)
     const route = this.resolveToolRoute(args, tool, { readOnly })
     const browserSessionId = route.logicalSessionId
     const transportSessionId = route.transportSessionId
@@ -1744,6 +1734,7 @@ export class BridgeHub {
     const diagnostic = BRIDGE_LOCAL_TOOLS.has(tool) && !BRIDGE_UNROUTED_TOOLS.has(tool)
     let effectiveRoute, routeSource
     if (diagnostic) {
+      enforceRequiredRoute(tool, args)
       if (args.allSessions) {
         if (["browserSessionId", "tabId", "targetId", "pageHandleId", "browserInstanceId"].some(key => args[key] !== undefined)) throw new Error("YUNTI_PARAMETER_INVALID: allSessions cannot be combined with an explicit page route")
         routeSource = "all-user-sessions"

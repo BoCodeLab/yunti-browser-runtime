@@ -22,6 +22,17 @@ Use this loop for normal page work:
 8. If an operation fails, read `retryable`, `retryBudget`, `recoveryAction`,
    and `resultUncertain`. Retry only when explicitly allowed by the shared budget.
 
+## Route Enforcement
+
+When the MCP server or bridge runs with `YUNTI_BROWSER_REQUIRE_ROUTE=1`, every
+page tool must name its page: pass `pageHandleId` (preferred), `sessionId`,
+`browserSessionId`, `tabId`, or `targetId`. A call without a route returns
+`YUNTI_ROUTE_REQUIRED` with `retryBudget=0`; list targets and retry with the
+intended page. Bridge-local diagnostics such as `yunti_get_network_log` and
+`yunti_list_console_messages` require `browserSessionId` or `allSessions:true`.
+Browser-level tools (target inventory, sessions, CDP event cache, memory) and
+`yunti_new_page` are unaffected.
+
 ## Recovery Rules
 
 Independent tasks use independent tabs and explicit page routes. A page handle

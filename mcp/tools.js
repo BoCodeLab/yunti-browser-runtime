@@ -1378,6 +1378,41 @@ const NON_PAGE_TARGET_TOOLS = new Set([
   "yunti_list_downloads",
 ])
 
+export const BRIDGE_UNROUTED_TOOLS = new Set([
+  "yunti_select_page",
+  "yunti_read_result_chunk",
+  "yunti_debug_export",
+  "yunti_trace_list",
+  "yunti_trace_export",
+  "yunti_trace_digest",
+  "yunti_trace_step",
+])
+
+// Bridge-local diagnostics that still address one page even though the bridge
+// answers them from its own buffers. They require browserSessionId or
+// allSessions:true instead of the page-tool route fields.
+export const ROUTED_DIAGNOSTIC_TOOLS = new Set(
+  [...BRIDGE_LOCAL_TOOLS].filter((name) => !BRIDGE_UNROUTED_TOOLS.has(name))
+)
+
+const UNROUTED_TOOLS = new Set([
+  ...BRIDGE_UNROUTED_TOOLS,
+  ...MEMORY_LOCAL_TOOLS,
+  ...META_LOCAL_TOOLS,
+  ...POLICY_BROWSER_CONTROLLER_TOOLS,
+  "yunti_close_page",
+])
+
+// Tools that must name a concrete page before they may touch the browser.
+// yunti_close_page is excluded because its required browserSessionId is itself
+// the route; browser-controller, memory, meta and unrouted bridge tools are
+// excluded because they do not address one page.
+export const PAGE_SCOPED_TOOLS = new Set(
+  TOOLS.map((tool) => tool.name).filter(
+    (name) => !UNROUTED_TOOLS.has(name) && !BRIDGE_LOCAL_TOOLS.has(name)
+  )
+)
+
 // Read-only classification is shared with the bridge's version gate and retry
 // policy so the two layers cannot drift apart.
 const READ_ONLY_TOOLS = POLICY_READ_ONLY_TOOLS

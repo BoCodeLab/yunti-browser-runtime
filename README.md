@@ -232,6 +232,7 @@ Yunti 默认使用本机 Bridge，不依赖项目托管的云端中继或平台�
 
 - Bridge 默认仅监听 `127.0.0.1`；设置 `YUNTI_BROWSER_BRIDGE_TOKEN` 可启用本地认证，
   绑定非 loopback 地址时必须提供 token。不要把 token 写进仓库或提交示例。
+- 设置 `YUNTI_BROWSER_REQUIRE_ROUTE=1` 后，页面工具必须显式传入 `pageHandleId`（推荐）、`sessionId`、`browserSessionId`、`tabId` 或 `targetId`；缺少路由会返回 `YUNTI_ROUTE_REQUIRED`，不会再回退到你当前活动标签。
 - 扩展声明了 `<all_urls>` 广泛页面访问权限（含 HTTP／HTTPS 与 localhost bridge 访问）；只从可信源码加载，也可在 popup 配置页面匹配范围。
 - 提交、删除、购买、发布、生产数据修改和敏感文件上传，应由 Agent 根据影响取得用户授权。
 - 本地凭据、日志、截图、浏览器 profile 和测试产物应保留在 Git 忽略的目录中。

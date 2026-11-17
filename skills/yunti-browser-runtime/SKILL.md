@@ -96,6 +96,13 @@ Ask the user before submitting, deleting, approving, purchasing, publishing, upl
   (`YUNTI_PAGE_HANDLE_INVALID`), or when it is combined with a conflicting
   `tabId` / `targetId` / `browserInstanceId` / `browserSessionId`
   (`YUNTI_PAGE_HANDLE_ROUTE_MISMATCH`). List targets again instead of retrying.
+- If the MCP server or bridge runs with `YUNTI_BROWSER_REQUIRE_ROUTE=1`, every
+  page tool must carry an explicit route: `pageHandleId` (preferred),
+  `sessionId`, `browserSessionId`, `tabId`, or `targetId`. A call without one
+  returns `YUNTI_ROUTE_REQUIRED` with `retryBudget=0`; list targets and retry
+  with the intended page instead of assuming the active tab. Routed diagnostics
+  (`yunti_get_network_log`, `yunti_list_console_messages`, ...) require
+  `browserSessionId` or `allSessions:true`.
 - Browser-level and raw CDP tools (`yunti_list_browser_targets`,
   `yunti_list_pages`, `yunti_get_browser_target`, `yunti_cdp_send_command`,
   `yunti_new_page`, `yunti_close_page`, `yunti_select_page`, and the

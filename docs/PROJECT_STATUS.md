@@ -1,5 +1,31 @@
 # Project Status
 
+## Route Enforcement (2026-11-17, 1.1.0)
+
+Added opt-in `YUNTI_BROWSER_REQUIRE_ROUTE=1`. Page-scoped tools now fail closed
+with `YUNTI_ROUTE_REQUIRED` when a call supplies no explicit page route, instead
+of falling back to the person's active tab. Accepted routes are `pageHandleId`
+(preferred), `sessionId`, `browserSessionId`, `tabId`, or `targetId`.
+Bridge-local diagnostics require `browserSessionId` or `allSessions:true`.
+Browser-controller, session, memory, meta, `yunti_close_page`, and unrouted
+bridge tools remain exempt.
+
+The rule lives in `mcp/route-policy.js`; `PAGE_SCOPED_TOOLS` and
+`ROUTED_DIAGNOSTIC_TOOLS` are derived in `mcp/tools.js`. Enforcement runs in the
+stdio MCP preflight, so a proxy client can enforce its own calls, and in the
+shared bridge hub, so an owner-level setting covers every client. README,
+SECURITY, TOOL_GUIDE, the Agent Workflow Contract, and the packaged skill
+document the variable and recovery path.
+
+Validation: `npm test` passed 323/326 with 0 failures and 3 opt-in browser skips;
+`YUNTI_E2E=1 YUNTI_E2E_HEADLESS=1 npm run test:interactions` passed 11/11 with 0
+failures and 0 skips; `YUNTI_E2E=1 YUNTI_E2E_HEADLESS=1 npm run test:e2e` passed
+1/1 with 0 failures; `npm run release:check` passed with npm package contents
+(115 files) and extension zip contents (26 files). `tests/route-enforcement.test.js`
+covers fail-closed behavior, explicit `sessionId`/`browserSessionId` routes,
+exempt browser tools, routed diagnostics, stdio preflight, and the legacy
+fallback when the variable is off.
+
 ## Documentation Consistency Sync (2026-11-17, 1.1.0)
 
 Aligned public documentation with the 1.1.0 source after a repository-wide

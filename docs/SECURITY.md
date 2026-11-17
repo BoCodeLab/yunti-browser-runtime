@@ -8,6 +8,9 @@ The first release is local single-user software:
 - local loopback bridge routes do not require a token by default;
 - setting `YUNTI_BROWSER_BRIDGE_TOKEN` enables `x-yunti-browser-token` checks
   for bridge routes, and binding to a non-loopback host requires a token;
+- setting `YUNTI_BROWSER_REQUIRE_ROUTE=1` makes page tools fail closed with
+  `YUNTI_ROUTE_REQUIRED` when no explicit page route is supplied, instead of
+  falling back to the active tab;
 - CORS only echoes local debug origins and browser-extension origins by default;
 - extension talks to the local bridge;
 - MCP tools default to `userId=local`;

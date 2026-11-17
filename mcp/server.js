@@ -14,6 +14,7 @@ import { createOwnerWatch } from "./bridge-owner-watch.js"
 import { jsonRpcErr, jsonRpcOk, toolError, toolOk } from "./json-rpc.js"
 import { forgetLearningMemory, getLearningMemory, rememberLearning } from "./memory.js"
 import { createOperationLedger, describeOperation } from "../lib/operation-ledger.js"
+import { enforceRequiredRoute } from "./route-policy.js"
 import {
   BRIDGE_LOCAL_TOOLS,
   BROWSER_SCOPED_TOOLS,
@@ -110,6 +111,7 @@ function withRouteUser(args = {}) {
 function preflightBrowserToolScope(tool, args = {}) {
   if (!BROWSER_SCOPED_TOOLS.has(tool)) return
   requireRouteUserId(args, tool)
+  enforceRequiredRoute(tool, args)
 }
 
 function bridgeRequestHeaders(bridgeToken = "") {

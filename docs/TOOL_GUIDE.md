@@ -199,6 +199,13 @@ taking an action whose effect cannot be verified from page state.
   follow-up calls on that tab.
 - Raw `targetId` or `tabId` remains the target selector for CDP and can also be
   supplied to page tools for controller-driven session recovery.
+- With `YUNTI_BROWSER_REQUIRE_ROUTE=1`, page tools fail with `YUNTI_ROUTE_REQUIRED`
+  unless they carry `pageHandleId`, `sessionId`, `browserSessionId`, `tabId`, or
+  `targetId`. Routed diagnostics (`yunti_get_network_log`,
+  `yunti_list_console_messages`, ...) require `browserSessionId` or
+  `allSessions:true`. Browser-level, session, memory, meta and unrouted bridge
+  tools are unaffected. This prevents a call from silently falling back to the
+  person's active tab.
 
 ## CDP Rules
 
