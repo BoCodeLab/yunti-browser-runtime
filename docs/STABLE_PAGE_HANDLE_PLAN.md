@@ -7,8 +7,9 @@ agent-facing unit of continuity. An agent should select a tab once and keep an
 opaque `pageHandleId`; runtime-internal `browserSessionId` replacement must not
 force the agent or user to select, refresh, or register the same live tab again.
 
-This is the next P8 reliability priority. It is additive and must not change the
-published `0.2.6` behavior until the compatibility and endurance gates pass.
+The P8.2.4a contract and route resolver are implemented in the 1.1.0 source.
+The remaining slices (b-e) must stay additive and must not regress the
+compatibility and endurance gates.
 
 ## Problem
 

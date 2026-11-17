@@ -13,6 +13,10 @@ The first release is local single-user software:
 - MCP tools default to `userId=local`;
 - no remote relay is part of the documented install path.
 
+When bridge auth is enabled in owner mode, the MCP server prints the bridge token
+header value to stderr so the extension popup can be configured. Treat stderr
+logs as sensitive whenever a token is configured.
+
 Tool results are delivered to the connected MCP client. Its model provider,
 telemetry, retention, and logging settings are outside Yunti's local transport
 boundary. A local Bridge does not mean the connected agent processes data only
@@ -26,9 +30,10 @@ on this machine.
   title, detail, tags, or source fields to disk. Agents should still avoid
   intentionally submitting raw secrets or personal data to memory.
 - DOM observation defaults to `balanced` redaction for credential-like values.
-  `strict` redaction additionally hides likely email, phone, Luhn-valid
-  payment-card-like values, address-like text, page titles, labels, names,
-  visible text, placeholders, values, and select option text.
+  `strict` redaction additionally hides PII-like text (likely email, phone,
+  Luhn-valid payment-card-like values, and address-like text) and, in structured
+  observation fields such as titles, labels, names, visible text, placeholders,
+  values, and select option text, any value of 16 or more characters.
 - Learning memory is stored under `~/.yunti_agent/users/{userId}/memory`.
 - Raw CDP event diagnostics are an explicit low-level exception: payloads are
   not redacted, are cached only in memory, and should be cleared after debugging
@@ -36,8 +41,22 @@ on this machine.
 - Raw CDP commands, script evaluation values, and performance traces may also
   contain unredacted page data. Redaction is heuristic and does not guarantee
   that every credential or sensitive value is recognized.
+- Human demonstration trace recording is an explicit raw-data exception: it
+  stores request/response headers and bodies, cookies, DOM subtrees, per-step
+  screenshots, and password field values without redaction under
+  `~/.yunti_agent/artifacts/traces/<traceId>/`. Only record on a profile you own,
+  and treat the artifact directory as credentials.
+- Task recording (`yunti_record_video`) captures one task tab's visible video
+  without audio, saves MP4 when the browser supports it and WebM otherwise, and
+  is capped at 30 seconds / 20 MB.
+- The optional operation ledger is disabled by default. Setting
+  `YUNTI_BROWSER_LEDGER=1` records tool names, argument keys, and hashes only,
+  not argument values.
 - Screenshot tools return real visible pixels. They do not inherit DOM
   redaction and should be used only when visual evidence is needed.
+- `yunti_get_page_snapshot` returns a plain page overview that includes short
+  value previews and is not covered by DOM observation redaction. Prefer
+  `yunti_observe_page` with the desired `redaction` mode on sensitive pages.
 - The content script does not call product-specific login APIs.
 
 ## Browser Permissions
@@ -49,17 +68,21 @@ The extension uses browser permissions required for automation:
 - `scripting` for on-demand content-script recovery and stylesheet injection;
 - `storage` for local bridge URL, optional token, user, and page-match settings;
 - `webRequest` for sanitized network observations;
-- `downloads` for download inventory and completion diagnostics; current tools
-  do not redirect downloads or read downloaded file contents;
+- `downloads` for download inventory and completion diagnostics, and for saving
+  a task recording through `chrome.downloads.download`; the download tools
+  themselves do not redirect downloads or read downloaded file contents;
 - `activeTab` for visible-tab capture fallback paths;
+- `tabCapture` for recording one explicitly selected task tab;
+- `offscreen` for the offscreen document that runs `MediaRecorder` while a task
+  recording is active;
 - `alarms` for the periodic browser-controller bridge recovery heartbeat.
 
-The extension currently declares broad `http://*/*` and `https://*/*` host
-access so it can register and operate arbitrary local user-selected pages. It
-also declares localhost bridge access for the local HTTP bridge. A narrower
-allowlist can be configured in the extension popup with page match patterns, and
-store-distributed releases should re-review whether broad host permissions are
-still appropriate for the intended audience.
+The extension declares `<all_urls>` along with explicit `http://*/*` and
+`https://*/*` host access so it can register and operate arbitrary local
+user-selected pages. It also declares localhost bridge access for the local HTTP
+bridge. A narrower allowlist can be configured in the extension popup with page
+match patterns, and store-distributed releases should re-review whether broad
+host permissions are still appropriate for the intended audience.
 
 The current browser-store readiness audit and submission checklist are tracked
 in [EXTENSION_DISTRIBUTION.md](EXTENSION_DISTRIBUTION.md). That document is the

@@ -100,10 +100,12 @@ evidence-backed post-`0.2.3` plan.
 - Follow with Observation v2, unified actionability/auto-wait, validated target
   recipes, sanitized trajectories, trust boundaries, capability profiles, and
   extension distribution.
-- Before semantic target recipes, add the P8.2.4 stable page handle contract:
-  agents select a live tab once, while navigation, reload, extension reconnect,
-  Bridge restart, and page-session replacement stay internal to the runtime.
-  See [STABLE_PAGE_HANDLE_PLAN.md](STABLE_PAGE_HANDLE_PLAN.md).
+- P8.2.4a is implemented in the 1.1.0 source: agents select a live tab once via
+  `pageHandleId`, while navigation, reload, extension reconnect, Bridge restart,
+  and page-session replacement stay internal to the runtime. Slices b-e
+  (navigation/context replacement, restart recovery, typed lifecycle and
+  cancellation, endurance gate) remain open. See
+  [STABLE_PAGE_HANDLE_PLAN.md](STABLE_PAGE_HANDLE_PLAN.md).
 - Keep remote browsers and advanced DevTools insight packs optional and later
   than measurable local reliability improvements.
 - Preserve local existing-browser operation, fine-grained MCP tools, the single

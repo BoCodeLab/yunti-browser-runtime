@@ -11,7 +11,8 @@ Use this loop for normal page work:
 
 1. Call `yunti_get_tool_usage_hints` when the tool contract is uncertain.
 2. Call `yunti_list_browser_targets` and choose the intended page
-   `browserSessionId`, or its `tabId` / `targetId` when not registered.
+   `pageHandleId` (preferred), or its `browserSessionId` / `tabId` / `targetId`
+   when no handle is returned.
 3. Call `yunti_observe_page` for the current page state.
 4. Act with a fresh uid when possible.
 5. If the page is loading or changing, call `yunti_wait_for`.

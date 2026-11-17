@@ -1,5 +1,35 @@
 # Project Status
 
+## Documentation Consistency Sync (2026-11-17, 1.1.0)
+
+Aligned public documentation with the 1.1.0 source after a repository-wide
+review. No runtime behavior changed; `mcp/tools.js` only had two
+`yunti_record_video` description strings corrected (MP4/WebM fallback and the
+actual saved filename).
+
+- README now states task recording is MP4 when supported and WebM otherwise,
+  drops the inaccurate offscreen image-processing claim, and names `<all_urls>`
+  in the host-permission note.
+- SECURITY now matches `dom-observer.js` strict redaction, lists
+  `tabCapture`/`offscreen`, separates read-only download inventory from recording
+  saves, and documents raw human-trace artifacts, task recording, the optional
+  ledger, the snapshot redaction exception, and bridge-token stderr output.
+- RELEASE records the current channel state (npm `0.2.6`, GitHub `v0.2.9`,
+  source `1.1.0`), the current zip name, and the full 26-file extension
+  inventory. INSTALL uses `install-skill.js`.
+- Extension distribution, store-copy, and permission-strategy docs now list the
+  complete 1.1.0 permission set including `alarms`, `downloads`, `tabCapture`,
+  `offscreen`, and `<all_urls>`.
+- ROADMAP, STABLE_PAGE_HANDLE_PLAN, AGENT_WORKFLOW_CONTRACT, TOOL_GUIDE,
+  SOAK_TEST, HUMAN_TRACE, RELEASE_0_2_9, YUNTI_1_0_CHANGES, CONTRIBUTING, and the
+  P8 status bullets now match shipped behavior.
+
+Validation: `npm run release:check` passed with 319 tests (316 pass, 0 fail, 3
+real-browser skips), npm package contents (114 files), and extension zip
+contents (26 files). The real-browser suites were not rerun; this sync is
+documentation-only apart from the two tool description strings and the added
+`operation-diagnostics.js` syntax check in `package.json`.
+
 ## GitHub Source Synchronization (2026-11-06, 1.1.0)
 
 The source candidate preserves the existing main history and synchronizes the
@@ -223,13 +253,14 @@ P8 status:
 - P8.2.3 Edge latency acceptance: complete locally with p95 <= 500 ms and
   max <= 10 seconds enforced by the soak runner; the qualifying run measured
   213 ms p95 and 956 ms max
-- P8.2.4 stable page handle: plan complete; next implementation slice is the
-  additive `pageHandleId` contract and shared route resolver in
+- P8.2.4a stable page handle contract and resolver: complete in the 1.1.0
+  source; slices b-e (navigation/context replacement, restart recovery, typed
+  lifecycle and cancellation, endurance gate) remain open; see
   [STABLE_PAGE_HANDLE_PLAN.md](STABLE_PAGE_HANDLE_PLAN.md)
 - Post-0.2.3 Edge sleeping-tab/session recovery hotfix: complete locally and
   validated against Microsoft Edge 150
-- P8.2 remaining stable page handle, typed lifecycle, and cancellation: stable
-  handle is the next priority; implementation has not started
+- P8.2 remaining: typed lifecycle and cancellation, plus the P8.2.4 b-e
+  slices, are open
 - P8.3 validated semantic target recipes and self-healing: planned
 - P8.4 persistent history, sanitized trajectories, and failure replay: planned
 - P8.5 trust boundary and hostile-page fixtures: planned
@@ -695,7 +726,8 @@ Latest detailed P6.2 status:
 - `npm run release:dry-run` and `npm run release:publish` pin the official npm
   registry at `https://registry.npmjs.org/`, avoiding accidental publication to
   a locally configured mirror registry.
-- `yunti-browser-runtime@0.2.0` is published on the official npm registry.
+- `yunti-browser-runtime@0.2.6` is the current npm `latest`; the 1.1.0 source
+  tree has no npm publication, Git tag, or GitHub Release yet.
 - Extension popup is a zero-config status panel by default; Bridge URL, page
   matching, and optional Bridge Token stay under advanced settings.
 - `npm run test:e2e` provides an opt-in real-browser Playwright smoke test for

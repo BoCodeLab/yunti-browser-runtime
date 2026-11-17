@@ -1245,7 +1245,7 @@ export const TOOLS = [
   {
     name: "yunti_record_video",
     description:
-      "Record one task tab to a WebM file with MediaRecorder. Start returns immediately; stop saves through chrome.downloads and returns the file name, byte count and truncation state. Recording is capped at 30s / 20MB.",
+      "Record one task tab with MediaRecorder; it prefers MP4/AVC and falls back to WebM. Start returns immediately; stop saves through chrome.downloads and returns the file name, byte count and truncation state. Recording is capped at 30s / 20MB.",
     inputSchema: {
       type: "object",
       required: ["action"],
@@ -1253,7 +1253,7 @@ export const TOOLS = [
         browserSessionId: { type: "string" },
         action: { type: "string", enum: ["start", "stop"] },
         maxDurationMs: { type: "integer", minimum: 1000, maximum: 30000 },
-        filename: { type: "string", description: "Optional file name (sanitized, .webm appended)." },
+        filename: { type: "string", description: "Optional file name hint (sanitized). The recorder supplies the saved file name as yunti-recording-<timestamp>.<mp4|webm> and returns the actual name." },
       },
     },
   },

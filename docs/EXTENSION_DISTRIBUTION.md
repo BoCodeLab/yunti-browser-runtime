@@ -57,12 +57,14 @@ Current file: `extension/manifest.json`.
 | `permissions.activeTab` | present | Visible-tab capture fallback and temporary page access semantics. | Low to medium; generally narrower than persistent host access. | Keep. |
 | `permissions.alarms` | present | Periodic browser-controller bridge recovery heartbeat so a suspended MV3 worker reconnects without user action. | Low; no user-visible surface. | Keep. |
 | `permissions.debugger` | present | CDP commands, target-level automation, console/runtime/network events, and low-level recovery. | High. Chrome shows a debugger warning and reviewers may ask why this is core. | Keep for now; store copy must explain this is the core browser automation transport. |
-| `permissions.downloads` | present | Read-only download reporting for `yunti_list_downloads`: id, local path, state, bytes, MIME and error. Yunti does not redirect downloads or take them over. | Medium. Chrome may warn about managing downloads; the extension only reads. Added in 0.2.9 because CDP cannot observe downloads at all — an extension tab debuggee cannot reach the Browser domain. | Keep; store copy must state the permission is read-only and the download stays in the browser's own directory. |
+| `permissions.downloads` | present | Download reporting for `yunti_list_downloads`: id, local path, state, bytes, MIME and error. The download tools themselves do not redirect or take over downloads; task recording separately saves its own recording file through `chrome.downloads.download`. Added in 0.2.9 because CDP cannot observe downloads at all — an extension tab debuggee cannot reach the Browser domain. | Medium. Chrome may warn about managing downloads; the inventory tools only read. | Keep; store copy must state the download inventory is read-only and downloaded files stay in the browser's own directory. |
 | `permissions.scripting` | present | Programmatically inject packaged content scripts into already-open supported pages after extension load or recovery. | Medium with broad host access; reviewers may ask why dynamic injection is needed. | Keep for developer/npm path so install does not require manual page refresh; explain it as recovery/registration, not arbitrary remote code execution. |
 | `permissions.storage` | present | Local bridge URL, optional token, user id/name, and page match settings. | Low. | Keep. |
 | `permissions.tabs` | present | Tab inventory, active tab selection, switching, and metadata routing. | Medium. Chrome may warn about browsing history. | Keep for now; evaluate whether any read paths can use host/activeTab data later. |
+| `permissions.tabCapture` | present | Record one explicitly selected task tab for `yunti_record_video`. | Medium. Chrome may warn about capturing tab content. | Keep; recording is explicit, user-started, capped, and never automatic. |
+| `permissions.offscreen` | present | Hosts the offscreen document that runs `MediaRecorder` while a task recording is active. | Low to medium. | Keep; the document exists only for an active recording. |
 | `permissions.webRequest` | present | Sanitized network diagnostics and request observation. | Medium to high with broad hosts. | Keep for now; P6.6.2 should evaluate optionalizing network diagnostics. |
-| `host_permissions` | `http://*/*`, `https://*/*` | Register and operate arbitrary user-selected http/https pages. | High because it maps to broad site access. | Keep for developer/npm path; store submission must decide broad access vs optional/site-request flow. |
+| `host_permissions` | `<all_urls>`, `http://*/*`, `https://*/*` | Register and operate arbitrary user-selected pages. | High because it maps to broad site access. | Keep for developer/npm path; store submission must decide broad access vs optional/site-request flow. |
 | `host_permissions` | `http://127.0.0.1/*`, `http://localhost/*` | Local bridge communication. | Low but should be explained as local-only bridge access. | Keep. |
 | `content_scripts.matches` | `http://*/*`, `https://*/*` | Observe and act on arbitrary web pages once loaded. | High because content scripts imply broad page access. | Keep for now; evaluate `optional_host_permissions` or user-triggered site access later. |
 
@@ -89,7 +91,7 @@ Required before submitting to either store:
   - at least one screenshot or diagram of the extension popup zero-config state;
   - optional short demo media showing local bridge + extension + agent workflow.
 - Package artifact:
-  - `npm run package-extension` zip;
+  - `npm run package:extension` zip;
   - package/manifest version consistency verified by `npm run release:check`;
   - no local-only residue in public docs.
 - Review notes:

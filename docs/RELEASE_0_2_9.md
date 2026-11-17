@@ -1,7 +1,8 @@
-# Yunti Browser Runtime 0.2.9 — candidate
+# Yunti Browser Runtime 0.2.9
 
-This is an unreleased reliability candidate addressing the fourteen required
-findings in the [audit checklist](AUDIT_FIXES_2026_10.md). MCP tool count is 54
+This release addresses the fourteen required findings in the
+[audit checklist](AUDIT_FIXES_2026_10.md). It is available as GitHub Release
+`v0.2.9`; the npm `latest` tag remains `0.2.6`. MCP tool count is 54
 (the 52 original tools plus `yunti_read_result_chunk` and `yunti_list_downloads`)
 and extension protocol remains 1. Runtime and extension versions both advance to
 0.2.9 so a partial upgrade cannot silently pair the new contracts with old

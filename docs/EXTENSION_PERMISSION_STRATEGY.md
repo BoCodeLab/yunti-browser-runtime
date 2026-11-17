@@ -7,7 +7,7 @@ product decision before any browser-store implementation work.
 ## Decision Summary
 
 Yunti will keep the current npm/unpacked extension path unchanged for the
-current `0.2.0` development cycle:
+current 1.1.0 developer/npm path:
 
 - broad `http` / `https` host access remains acceptable for the local developer
   and npm-installed extension path;
@@ -74,8 +74,10 @@ The safest product path is therefore:
 
 Keep current behavior:
 
-- `permissions`: `activeTab`, `debugger`, `scripting`, `storage`, `tabs`, `webRequest`.
-- `host_permissions`: `http://*/*`, `https://*/*`, localhost bridge access.
+- `permissions`: `activeTab`, `alarms`, `debugger`, `downloads`, `offscreen`,
+  `scripting`, `storage`, `tabs`, `tabCapture`, `webRequest`.
+- `host_permissions`: `<all_urls>`, `http://*/*`, `https://*/*`, localhost
+  bridge access.
 - Static content scripts for `http` / `https` pages.
 - Programmatic injection for already-open supported pages after extension load,
   startup, bridge recovery, or target inventory refresh.

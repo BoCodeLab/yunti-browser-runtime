@@ -67,7 +67,7 @@ npm run release:check
 
 - 公开文档不要出现本机绝对路径、内部代号或个人信息
 - 改动 `extension/` 或 `mcp/` 时同步更新测试与 `docs/TOOL_GUIDE.md`
-- 新增公开工具必须同步更新 soak coverage 清单，否则 `npm run check:action-results` 会失败
+- 新增公开工具必须同步更新 soak coverage 清单（`scripts/soak/plan.js`），否则 `tests/soak-foundation.test.js` 会失败；`npm run check:action-results` 校验的是 `docs/ACTION_RESULT_COVERAGE.md` 文档矩阵
 
 ## 发布
 

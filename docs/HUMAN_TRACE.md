@@ -42,7 +42,7 @@ yunti_trace_digest({ includeBodies:true }) # 连请求/响应体一起（截断�
 yunti_trace_step({ traceId?, stepId })     # 某一步的完整 DOM 与请求
 yunti_trace_digest({ includeContext:true }) # 包含录制开始时已打开的标签
 yunti_trace_digest({ includeAssets:true })  # 包含静态资源（默认只看 API/文档）
-yunti_trace_list() / yunti_trace_export()  # 列表 / ZIP 打包
+yunti_trace_list() / yunti_trace_export({ traceId })  # 列表 / ZIP 打包
 ```
 
 弹窗关闭后重新打开会显示「上次录制」，同样可以复制给 Agent。

@@ -83,12 +83,16 @@ Edge certification notes, and any public privacy-policy explanation.
 | Manifest item | User-facing reason | Reviewer-facing detail | Keep / decide |
 | --- | --- | --- | --- |
 | `activeTab` | Allows temporary access to the visible tab for user-directed capture and fallback operations. | Used as a narrower visible-tab fallback where possible. It does not replace persistent access needed for the current automation workflow. | Keep. |
+| `alarms` | Lets the extension reconnect to the local bridge after the browser suspends its background worker. | Used only for a periodic local bridge recovery heartbeat; no user-visible surface and no data collection. | Keep. |
 | `debugger` | Enables the local agent to control the user's browser tab through the browser's debugging protocol. | Core transport for CDP commands, target routing, console/runtime diagnostics, screenshots, and low-level recovery. This is high-sensitivity and must be explained as the product's primary browser automation mechanism. | Keep for current developer path; re-review before store submission. |
+| `downloads` | Lets the runtime report where downloads landed and save a task recording the user explicitly starts. | The download inventory tools only read metadata and never redirect downloads. `chrome.downloads.download` is used only to save the recording file produced by `yunti_record_video`. | Keep; explain both uses separately. |
 | `scripting` | Lets the extension inject its packaged content scripts into supported pages that were already open before the extension loaded. | Used for automatic page registration and recovery after install, browser startup, or background service worker restart. It does not execute remote code. | Keep for current developer path so users do not need to refresh pages by default; re-review before store submission. |
 | `storage` | Saves local extension settings such as bridge URL, optional token, user id/name, and page match settings. | Stores local configuration only. It is not used for hosted sync by default. | Keep. |
+| `tabCapture` | Records one task tab when the user explicitly starts `yunti_record_video`. | Captures visible tab video without audio, only for the duration the user started; capped at 30 s / 20 MB. Never starts automatically. | Keep; re-review before store submission. |
+| `offscreen` | Hosts the offscreen document that runs `MediaRecorder` during a task recording. | The document exists only while a recording is active and communicates only with the extension's own service worker. | Keep. |
 | `tabs` | Lets the agent list and switch the user's open browser tabs. | Needed for tab inventory, target selection, activation, and routing metadata. Store copy should explain that tab metadata is used only for user-directed local automation. | Keep for current workflow; evaluate narrower alternatives later. |
 | `webRequest` | Lets the runtime provide sanitized network diagnostics when debugging page automation. | Used for observation and diagnostics, not ad blocking or request modification. Because this combines with broad hosts, consider making network diagnostics optional in a later slice. | Keep for developer path; P6.6.3 should decide optionalization. |
-| `host_permissions` for `http://*/*` and `https://*/*` | Lets the extension work on the web pages the user wants the agent to operate. | Broad host access supports arbitrary user-selected business apps, websites, and local workflows. This has the highest trust and review burden. Store submission must choose between broad access and an optional/site-grant UX. | Decision required before store submission. |
+| `host_permissions` for `<all_urls>`, `http://*/*` and `https://*/*` | Lets the extension work on the web pages the user wants the agent to operate. | Broad host access supports arbitrary user-selected business apps, websites, and local workflows. This has the highest trust and review burden. Store submission must choose between broad access and an optional/site-grant UX. | Decision required before store submission. |
 | `host_permissions` for `http://127.0.0.1/*` and `http://localhost/*` | Lets the extension communicate with the local bridge on the user's machine. | Required for local loopback communication. The default bridge URL is `http://127.0.0.1:48887`; no hosted relay is used by default. | Keep. |
 | `content_scripts.matches` for `http://*/*` and `https://*/*` | Lets the extension observe and act on user-selected web pages. | Required for DOM observation, fresh element ids, click/fill/select/scroll actions, and page registration. Consider optional host permission UX before a store release if broad install-time warnings are unacceptable. | Decision required before store submission. |
 
@@ -117,6 +121,14 @@ sensitive payloads. Users and agents should prefer sanitized observations and
 diagnostics, use screenshots and raw CDP only when needed, and clear raw CDP
 diagnostics after debugging.
 
+Task recording is explicit: the extension records the selected tab's visible
+video without audio and saves it as a local file through the browser's downloads
+API. Human demonstration trace recording is also explicit and intentionally raw:
+it stores request/response headers and bodies, cookies, DOM subtrees, per-step
+screenshots, and password field values without redaction in the local Yunti data
+directory. Treat trace artifacts as credentials and record only on a profile you
+own. Neither recording type is uploaded to a hosted Yunti service.
+
 Learning memory, if used, is stored on the local filesystem under the user's
 Yunti data directory. Users can delete local learning memory and can remove the
 browser extension at any time.
@@ -140,6 +152,9 @@ actual submitted build and privacy policy.
 | Console diagnostics | Yes. | Sanitized summaries may be cached locally in memory. | No. | Used to debug page automation and JavaScript errors. |
 | Learning memory | Optional MCP feature. | Yes, local filesystem only when the user/agent writes memory. | No. | Sanitized before disk writes; users can delete memory. |
 | Bridge settings | Yes. | Yes, in extension local storage. | No. | Stores bridge URL, optional token, user id/name, and page-match settings. |
+| Task recording (`yunti_record_video`) | Yes, only when explicitly started. | Saved as a local video file through `chrome.downloads`; not retained by the extension after the recording ends. | No. | Captures the selected tab's visible video without audio; capped at 30 s / 20 MB. |
+| Human demonstration trace (`yunti_trace_start`) | Yes, only when explicitly started. | Yes, raw artifacts on the local filesystem under `~/.yunti_agent/artifacts/traces/`. | No. | Intentionally raw: request/response headers and bodies, cookies, DOM subtrees, screenshots, and password values without redaction. Treat as credentials. |
+| Operation ledger (optional) | Only when `YUNTI_BROWSER_LEDGER=1` is set. | Yes, local metadata: tool names, argument keys, and hashes. | No. | Disabled by default; never stores argument values. |
 
 ## Reviewer Notes Draft
 

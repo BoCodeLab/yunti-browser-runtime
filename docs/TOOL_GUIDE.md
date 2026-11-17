@@ -413,8 +413,12 @@ state returned alongside it before concluding anything about the page.
 - Read-only inspection is allowed by default.
 - Destructive, financial, credential, upload, or submit actions should require
   explicit user confirmation in the agent workflow.
-- Tool outputs redact likely cookies, authorization headers, passwords, and
-  token-like values.
+- `yunti_observe_page`, `yunti_find_elements`, network tools, console tools, and
+  learning memory redact likely cookies, authorization headers, passwords, and
+  token-like values before returning or storing text.
+- `yunti_get_page_snapshot` returns a plain page overview (including short value
+  previews) and is not covered by DOM observation redaction; prefer
+  `yunti_observe_page` with the desired `redaction` mode on sensitive pages.
 - Learning memory and console diagnostics sanitize likely secrets and PII-like
   text before local storage. Raw CDP events are the explicit low-level exception
   and should be cleared after debugging with `yunti_clear_cdp_events`.
@@ -437,7 +441,7 @@ state returned alongside it before concluding anything about the page.
 
 `yunti_trace_start` / `yunti_trace_status` / `yunti_trace_stop` / `yunti_trace_list` / `yunti_trace_export` / `yunti_trace_digest` / `yunti_trace_step`：录制全部标签的真实操作、每步目标 DOM 子树与截图、原始请求/响应（含请求头与密码值）；digest/step 让 Agent 直接读取录制内容。详见 [真人示范录制](HUMAN_TRACE.md)。
 
-## 1.0 分支新增工具（18）
+## 1.0 分支新增工具（18，已并入 1.1.0）
 
 多 Agent：`yunti_session_start`、`yunti_session_list`、`yunti_session_status`、`yunti_session_stop`、`yunti_borrow_tab`、`yunti_return_tab`。
 
@@ -445,7 +449,7 @@ state returned alongside it before concluding anything about the page.
 
 平台：`yunti_request_help`、`yunti_session_resume`、`yunti_record_video`。
 
-参数与返回结构以 `yunti_get_tool_usage_hints` 与 `tools/list` 为准；详见 [1.0 分支变更](YUNTI_1_0_CHANGES.md)。
+参数与返回结构以 `yunti_get_tool_usage_hints` 与 `tools/list` 为准；详见 [1.1.0 源码变更](YUNTI_1_0_CHANGES.md)。
 
 ## 观察超时诊断与 CDP 采集
 

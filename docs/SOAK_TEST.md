@@ -12,6 +12,10 @@ error, incomplete MCP tool coverage, duplicate guarded write, or duration below
 15 minutes. It also fails when call p95 exceeds 500 ms or any call exceeds 10
 seconds.
 
+As of the 1.1.0 source the coverage plan contains 79 tools. The 52/52 figures in
+the baseline sections below are historical records for 0.2.5/0.2.6, not current
+coverage.
+
 ## Run After Installation
 
 Install the Playwright Chromium binary once if it is not already available:

@@ -24,7 +24,7 @@
 
 ## 3. 平台能力（C）
 
-- `yunti_record_video`：`chrome.tabCapture` + offscreen `MediaRecorder` 录制任务标签为 WebM，通过 `chrome.downloads` 落盘；上限 30s / 20MB，超限返回 `truncated`。
+- `yunti_record_video`：`chrome.tabCapture` + offscreen `MediaRecorder` 录制任务标签，浏览器支持时保存为 MP4（Chrome 126+ 常见），否则回退 WebM，通过 `chrome.downloads` 落盘；上限 30s / 20MB，超限返回 `truncated`。
 - 人机协作：内容脚本上报 `isTrusted` 的人工输入；写操作在 1.5s 内检测到人工输入会返回 `YUNTI_HUMAN_TAKEOVER`（可恢复），调用 `yunti_session_resume` 后继续。
 - `yunti_request_help`：设置 HELP 徽标请求人工完成登录/验证码/确认，不阻塞 Agent。
 - 远程绑定：非 loopback 地址必须配置 `YUNTI_BROWSER_BRIDGE_TOKEN`，否则 bridge 拒绝启动（0.2.9 已有行为，本次补充回归测试与说明）。
@@ -32,7 +32,7 @@
 ## 4. 已知边界（未在本分支完成）
 
 - 协作层只实现「人工输入让路 + 求助 + 恢复」，尚未做 BrowserSkill 级别的输入归因、跨 frame 时间校验与编辑保持。
-- 录屏输出 WebM，不是 MP4；远程使用 HTTPS 长轮询/反向代理，不是 BrowserSkill 式鉴权 WSS 配对。
+- 录屏优先 MP4/AVC，浏览器不支持该编码时回退 WebM；远程使用 HTTPS 长轮询/反向代理，不是 BrowserSkill 式鉴权 WSS 配对。
 - Canvas 视觉引用、完整请求重放、自动更新与 i18n 不在本分支范围。
 
 ## 5. 升级与验证
@@ -45,6 +45,6 @@ npm run check       # syntax
 npm run release:check
 ```
 
-扩展需要在 `chrome://extensions` 中重新加载未打包扩展，并确认 popup 版本为 1.1.0。旧会话/旧 pageHandle 在升级后可能需要重新注册。真实浏览器验收还需设置 `YUNTI_E2E=1`；普通 `npm test` 的浏览器跳过项不能算通过。
+扩展需要在 `chrome://extensions` 中重新加载未打包扩展，并确认扩展版本为 1.1.0（popup 不显示版本号）。旧会话/旧 pageHandle 在升级后可能需要重新注册。真实浏览器验收还需设置 `YUNTI_E2E=1`；普通 `npm test` 的浏览器跳过项不能算通过。
 
 1.1.0 另包含[观察阶段诊断与 CDP 性能优化](OBSERVE_TIMEOUT_DIAGNOSTICS.md)。本次验证结果见[项目状态](PROJECT_STATUS.md)。

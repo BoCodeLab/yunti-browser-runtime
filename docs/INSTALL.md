@@ -106,12 +106,15 @@ configuration file or UI.
 npm run print-config -- --agent codex --human
 ```
 
-Then install the browser skill if your Codex setup supports skills:
+Then install the packaged browser skill:
 
 ```bash
-mkdir -p ~/.codex/skills
-cp -R skills/yunti-browser-runtime ~/.codex/skills/
+node scripts/install-skill.js --harness codex
 ```
+
+`--harness` supports `codex`, `claude-code`, `cursor`, `cline`, and `dsh`; use
+`--dest <dir>` for other skill directories and add `--force` after confirming an
+existing install should be replaced.
 
 Start a new Codex session after adding the MCP server and skill. For browser
 tasks, the session should call `yunti_get_tool_usage_hints` first, then
