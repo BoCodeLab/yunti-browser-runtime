@@ -25,6 +25,11 @@ const RESULT_HANDOFF_LIMIT = 8
 const RESULT_HANDOFF_MAX_CHARS = 8_000_000
 
 export const DEFAULT_TOOL_TIMEOUT_MS = 30_000
+// A request that no controller poll can pick up will not succeed by waiting out
+// the full tool timeout: the extension is not polling at all (suspended MV3
+// worker, stalled loop, or reload). Fail after a short delivery grace so the
+// caller can retry within its own budget instead of burning 30 seconds.
+const DEFAULT_CONTROLLER_DELIVERY_GRACE_MS = 5_000
 export const CURRENT_EXTENSION_PROTOCOL_VERSION = 1
 const MAX_NETWORK_EVENTS = 1000
 const MAX_CDP_EVENTS = 2000
@@ -320,6 +325,8 @@ function summarizeSession(session, activeSessionId) {
     pollers: session.pollers.length,
     updatedAt: meta.updatedAt || "",
     lastSeenAt: meta.lastSeenAt || "",
+    lastPollerSeenAt: session.lastPollerSeenAt ? isoNow(session.lastPollerSeenAt) : "",
+    pollerGapMs: Number.isFinite(session.pollerGapMs) ? session.pollerGapMs : null,
     expiresAt: meta.expiresAt || "",
     staleReason: redactLikelySensitiveText(meta.staleReason || session.staleReason || "", 240),
   }
@@ -343,11 +350,17 @@ export class BridgeHub {
     runtimeVersion = "",
     expectedExtensionVersion = "",
     expectedProtocolVersion = null,
+    controllerDeliveryGraceMs = DEFAULT_CONTROLLER_DELIVERY_GRACE_MS,
   } = {}) {
     this.sessions = new Map()
     // Recently expired session ids: bounded tombstones for late retries.
     this.staleSessions = new Map()
     this.pendingRequests = new Map()
+    this.controllerNoPollerCount = 0
+    this.controllerDeliveryGraceMs = Math.max(
+      500,
+      Number(controllerDeliveryGraceMs) || DEFAULT_CONTROLLER_DELIVERY_GRACE_MS
+    )
     this.networkEvents = []
     this.cdpEvents = []
     this.consoleMessages = []
@@ -1476,6 +1489,8 @@ export class BridgeHub {
         resolve,
         reject,
         timer,
+        deliveryTimer: null,
+        delivered: false,
         browserSessionId,
         transportSessionId,
         userId: routeUserId,
@@ -1484,10 +1499,18 @@ export class BridgeHub {
     })
 
     const poller = session.pollers.shift()
+    const pending = this.pendingRequests.get(requestId)
     if (poller) {
+      if (pending) pending.delivered = true
       poller(payload)
     } else {
       session.queue.push(payload)
+      if (pending && timeoutMs > this.controllerDeliveryGraceMs) {
+        pending.deliveryTimer = setTimeout(() => {
+          this.failUndeliveredRequest(requestId, session)
+        }, this.controllerDeliveryGraceMs)
+        pending.deliveryTimer?.unref?.()
+      }
     }
     this.recordActivity({
       type: "tool-request",
@@ -1499,6 +1522,56 @@ export class BridgeHub {
       summary: { transportSessionId, targetTabId: route.targetTabId },
     })
     return promise
+  }
+
+  // A queued request that no controller poll has picked up is not going to
+  // succeed by waiting out the full tool budget. Answer with a structured,
+  // retryable failure so the caller can react while the extension recovers.
+  failUndeliveredRequest(requestId, session) {
+    const pending = this.pendingRequests.get(requestId)
+    if (!pending || pending.delivered) return
+    // A poller that appeared after the request was queued will pick it up on
+    // its current cycle; do not pre-empt that delivery.
+    if (session.pollers.length > 0) return
+    this.pendingRequests.delete(requestId)
+    clearTimeout(pending.timer)
+    clearTimeout(pending.deliveryTimer)
+    session.queue = session.queue.filter((request) => request.id !== requestId)
+    this.controllerNoPollerCount += 1
+    this.recordActivity({
+      type: "tool-result",
+      operationId: requestId,
+      userId: pending.userId,
+      tool: pending.tool,
+      browserSessionId: pending.browserSessionId,
+      status: "no-poller",
+      message: `No controller poll received ${pending.tool} within ${this.controllerDeliveryGraceMs}ms`,
+    })
+    const error = new Error(
+      `YUNTI_CONTROLLER_UNRESPONSIVE: no Yunti extension controller poll picked up ${pending.tool}. ` +
+        `The extension is not polling the bridge (suspended worker, stalled loop, or reload). ` +
+        `retryable=true retryBudget=1 recoveryAction=wait_for_controller_then_retry`
+    )
+    error.structuredFailure = {
+      code: "YUNTI_CONTROLLER_UNRESPONSIVE",
+      retryable: true,
+      retryBudget: 1,
+      recoveryAction: "wait_for_controller_then_retry",
+      resultUncertain: false,
+      recoverable: true,
+      recoveryHint: {
+        reason: "controller-not-polling",
+        nextAction: "retry_once_after_controller_reconnects",
+        recommendedTools: ["yunti_list_browser_targets", "yunti_observe_page"],
+      },
+      nextStepHint:
+        "Wait a few seconds and retry once. If it repeats, reload the Yunti extension or run `npm run doctor` to check the controller.",
+      diagnostics: {
+        controllerDeliveryGraceMs: this.controllerDeliveryGraceMs,
+        transportSessionId: pending.transportSessionId,
+      },
+    }
+    pending.reject(error)
   }
 
   recordNetworkEvent(input) {
@@ -1889,6 +1962,10 @@ export class BridgeHub {
     if (!session) {
       throw staleSessionError(browserSessionId, "not registered or heartbeat expired")
     }
+    const polledAt = Date.now()
+    session.pollerGapMs = session.lastPollerAt ? polledAt - session.lastPollerAt : null
+    session.lastPollerAt = polledAt
+    session.lastPollerSeenAt = polledAt
     this.refreshSession(session)
     if (isBrowserControllerSession(session)) {
       // Page-session fan-out is an O(sessions) sweep. The controller poll cycle
@@ -1903,7 +1980,12 @@ export class BridgeHub {
     if (signal?.aborted) return { type: "noop", id: randomUUID(), aborted: true }
     while (session.queue.length > 0) {
       const request = session.queue.shift()
-      if (this.pendingRequests.has(request.id) && request.deadlineAt > Date.now()) return request
+      const pending = this.pendingRequests.get(request.id)
+      if (pending && request.deadlineAt > Date.now()) {
+        pending.delivered = true
+        clearTimeout(pending.deliveryTimer)
+        return request
+      }
     }
 
     return new Promise((resolve) => {
@@ -2007,6 +2089,7 @@ export class BridgeHub {
       return { accepted: false, error: "browserSessionId mismatch" }
     }
     clearTimeout(pending.timer)
+    clearTimeout(pending.deliveryTimer)
     this.pendingRequests.delete(requestId)
     if (ok) {
       if (result?.diagnostics?.operationId === requestId) {
@@ -2177,6 +2260,7 @@ export class BridgeHub {
         cdpEvents: this.cdpEvents.filter((event) => browserSessionIds.has(event.browserSessionId)).length,
         droppedDiagnosticEvents: this.droppedEventCount(browserSessionIds),
         activityEvents: this.activityEvents.length,
+        controllerNoPollerCount: this.controllerNoPollerCount,
       },
       recentActivity: this.activityEvents
         .filter((event) => !userId || event.userId === userId)

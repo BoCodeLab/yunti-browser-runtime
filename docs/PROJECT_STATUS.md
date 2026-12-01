@@ -1,5 +1,36 @@
 # Project Status
 
+## Controller Liveness Hardening (2026-12-01, 1.1.0)
+
+A Codex session showed two `yunti_list_browser_targets` calls timing out at the
+bridge's 30-second budget while every other Yunti call stayed under a second.
+The bridge had queued the requests but no controller poll picked them up, and
+neither the extension's 8-second queue failure nor its 25-second tool timeout
+fired, proving the request never reached the extension.
+
+- The bridge now fails a queued request after a short delivery grace (5 seconds)
+  with `YUNTI_CONTROLLER_UNRESPONSIVE` (`retryable=true`, `retryBudget=1`,
+  `recoveryAction=wait_for_controller_then_retry`) instead of waiting out the
+  full tool timeout. A poller that appears inside the grace still receives the
+  request; a late result after the fast failure is ignored.
+- Controller sessions record `lastPollerSeenAt` and `pollerGapMs`; the console
+  state adds `diagnostics.controllerNoPollerCount`, and each fast failure is
+  written to the activity log with status `no-poller`.
+- The extension bounds each controller long poll with a 35-second client-side
+  signal, so a hung bridge response aborts that poll and the loop retries
+  instead of leaving the controller without a poller.
+- `tests/controller-liveness.test.js` covers the fast failure, delivery inside
+  the grace, a waiting poller, late-result rejection, and poll timing records.
+
+Validation: `node --test tests/controller-liveness.test.js` passed 5/5;
+`npm test` passed 328/331 with 0 failures and 3 opt-in browser skips; the test
+script is pinned to `--test-concurrency=2` so the suite does not exhaust memory
+on a low-memory host; `npm run release:check` passed with npm package contents
+(115 files) and extension zip contents (26 files). The legacy routing tests in
+`tests/bridge.test.js` and `tests/contracts.test.js` now clear an ambient
+`YUNTI_BROWSER_REQUIRE_ROUTE` so a user-level setting cannot rewrite their
+expectations.
+
 ## Route Enforcement (2026-11-17, 1.1.0)
 
 Added opt-in `YUNTI_BROWSER_REQUIRE_ROUTE=1`. Page-scoped tools now fail closed

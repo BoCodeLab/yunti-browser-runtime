@@ -366,7 +366,7 @@ export function createSessionManager(options = {}) {
             session.browserSessionId
           )}&timeoutMs=25000`
           const response = await fetch(url, {
-            signal: controller.signal,
+            signal: boundedPollSignal(controller.signal, 35_000),
             headers: bridgeHeaders(settings),
           })
           const event = await response.json()
@@ -1163,6 +1163,16 @@ function delay(ms) {
 function normalizeTimeout(value, fallback) {
   const timeoutMs = Number(value)
   return Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : fallback
+}
+
+// A long poll can hang forever if the bridge stops answering. Bound each fetch
+// so a stuck request cannot leave the controller without a poller; the poll
+// loop catches the abort and retries after a short delay.
+function boundedPollSignal(outerSignal, timeoutMs) {
+  if (typeof AbortSignal?.timeout === "function" && typeof AbortSignal?.any === "function") {
+    return AbortSignal.any([outerSignal, AbortSignal.timeout(timeoutMs)])
+  }
+  return outerSignal
 }
 
 function isTimeoutError(error) {

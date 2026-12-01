@@ -103,6 +103,11 @@ Ask the user before submitting, deleting, approving, purchasing, publishing, upl
   with the intended page instead of assuming the active tab. Routed diagnostics
   (`yunti_get_network_log`, `yunti_list_console_messages`, ...) require
   `browserSessionId` or `allSessions:true`.
+- `YUNTI_CONTROLLER_UNRESPONSIVE` means no extension controller poll picked the
+  request up within the delivery grace. It is retryable with `retryBudget=1`:
+  wait briefly and retry once. If it repeats, reload the extension or run
+  `npm run doctor`; a `no-poller` activity entry and
+  `diagnostics.controllerNoPollerCount` show the same condition.
 - Browser-level and raw CDP tools (`yunti_list_browser_targets`,
   `yunti_list_pages`, `yunti_get_browser_target`, `yunti_cdp_send_command`,
   `yunti_new_page`, `yunti_close_page`, `yunti_select_page`, and the

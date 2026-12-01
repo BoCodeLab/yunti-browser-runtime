@@ -8,6 +8,10 @@ import { BridgeHub } from "../mcp/bridge-hub.js"
 import { handleJsonRpc } from "../mcp/server.js"
 import { BROWSER_CONTROLLER_TOOLS } from "../lib/tool-policy.js"
 
+// Keep the legacy active-tab routing expectations independent of a user-level
+// YUNTI_BROWSER_REQUIRE_ROUTE setting; the route-enforcement tests opt in.
+delete process.env.YUNTI_BROWSER_REQUIRE_ROUTE
+
 test("tool arguments reject unknown budgets and invalid nested fields", () => {
   assert.throws(() => validateToolArguments("yunti_evaluate_script", { expression: "1", timeout_ms: 90000 }), /unknown argument.*timeout_ms/)
   assert.throws(() => validateToolArguments("yunti_evaluate_script", { expression: "1", maxLength: -1 }), /range/)

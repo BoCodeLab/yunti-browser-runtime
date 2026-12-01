@@ -207,6 +207,23 @@ taking an action whose effect cannot be verified from page state.
   tools are unaffected. This prevents a call from silently falling back to the
   person's active tab.
 
+## Controller Liveness
+
+- A tool request is delivered only through the extension controller's long poll.
+  If no controller poll picks the request up within the delivery grace (5
+  seconds by default), the bridge fails fast with
+  `YUNTI_CONTROLLER_UNRESPONSIVE` (`retryable=true`, `retryBudget=1`,
+  `recoveryAction=wait_for_controller_then_retry`) instead of waiting out the
+  30-second tool timeout.
+- Retry once after a short wait. If it repeats, reload the Yunti extension or run
+  `npm run doctor`. The bridge activity log records a `no-poller` entry and
+  `diagnostics.controllerNoPollerCount` increments.
+- Controller session rows expose `lastPollerSeenAt` and `pollerGapMs`, so a
+  suspended or stalled worker is visible before it causes a timeout.
+- The extension bounds each long poll with a client-side timeout; a hung bridge
+  response aborts that poll and the loop retries instead of leaving the
+  controller without a poller.
+
 ## CDP Rules
 
 - CDP and content-script actions are complementary first-class backends. Choose

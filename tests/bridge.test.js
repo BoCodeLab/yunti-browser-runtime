@@ -14,6 +14,11 @@ import {
   TOOLS,
 } from "../mcp/server.js"
 
+// Route enforcement is opt-in per process, but a user-level variable on the
+// machine must not silently rewrite the legacy routing expectations below.
+// tests/route-enforcement.test.js enables it explicitly in its own process.
+delete process.env.YUNTI_BROWSER_REQUIRE_ROUTE
+
 const require = createRequire(import.meta.url)
 const packageJson = require("../package.json")
 const PACKAGE_VERSION = packageJson.version
