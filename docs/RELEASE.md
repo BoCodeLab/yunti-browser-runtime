@@ -25,7 +25,7 @@ Expected state before a new release:
 - GitHub repository URL returns a non-404 status.
 - GitHub issues URL returns a non-404 status or the issue tracker URL is updated.
 - `npm view yunti-browser-runtime` returns the published package. As of
-  2026-11-17 the npm `latest` tag is `0.2.6`, the GitHub Release is `v0.2.9`,
+  2026-12-04 the npm `latest` tag is `0.2.6`, the GitHub Release is `v1.1.0`,
   and the source tree is `1.1.0`; confirm the intended channel and version
   before publishing. A first-ever publish may return E404.
 

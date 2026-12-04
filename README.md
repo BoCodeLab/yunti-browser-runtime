@@ -40,7 +40,7 @@ Agent 可以读取页面、定位元素、填写表单、管理标签页，并�
 ## 当前版本与实测
 
 **`main` 当前源码版本为 1.1.0，提供 79 个 MCP 工具。** 下方安装、更新命令均使用 `main`。
-GitHub Release 仍为 [v0.2.9](https://github.com/BoCodeLab/yunti-browser-runtime/releases/tag/v0.2.9)；1.1.0 尚未创建对应 Release 或 tag。
+GitHub Release 为 [v1.1.0](https://github.com/BoCodeLab/yunti-browser-runtime/releases/tag/v1.1.0)。
 新增能力与升级说明见 [1.1.0 源码变更](docs/YUNTI_1_0_CHANGES.md)。
 
 2026-12-04 对 1.1.0 源码完成以下验证（独立观察诊断验收沿用 2026-11-06 记录）：

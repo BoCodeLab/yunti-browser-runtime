@@ -1,5 +1,12 @@
 # Project Status
 
+## GitHub Release v1.1.0 (2026-12-04, 1.1.0)
+
+Created annotated tag `v1.1.0` and the GitHub Release
+[v1.1.0](https://github.com/BoCodeLab/yunti-browser-runtime/releases/tag/v1.1.0)
+from the 1.1.0 source tree. The release carries the packaged extension zip;
+npm `latest` remains `0.2.6` and this release does not publish to npm.
+
 ## Result Transport and MV3 Reliability (2026-12-04, 1.1.0)
 
 A live session showed `yunti_evaluate_script` timing out after 30–35 seconds
@@ -113,7 +120,7 @@ actual saved filename).
   `tabCapture`/`offscreen`, separates read-only download inventory from recording
   saves, and documents raw human-trace artifacts, task recording, the optional
   ledger, the snapshot redaction exception, and bridge-token stderr output.
-- RELEASE records the current channel state (npm `0.2.6`, GitHub `v0.2.9`,
+- RELEASE records the current channel state (npm `0.2.6`, GitHub `v1.1.0`,
   source `1.1.0`), the current zip name, and the full 26-file extension
   inventory. INSTALL uses `install-skill.js`.
 - Extension distribution, store-copy, and permission-strategy docs now list the

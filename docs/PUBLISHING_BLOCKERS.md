@@ -2,12 +2,12 @@
 
 ## Distribution Status
 
-Checked on 2026-10-15:
+Checked on 2026-12-04:
 
 - The public repository is
   [BoCodeLab/yunti-browser-runtime](https://github.com/BoCodeLab/yunti-browser-runtime).
 - The latest GitHub release is
-  [v0.2.9](https://github.com/BoCodeLab/yunti-browser-runtime/releases/tag/v0.2.9).
+  [v1.1.0](https://github.com/BoCodeLab/yunti-browser-runtime/releases/tag/v1.1.0).
   The recommended installation path uses GitHub source or the release's source
   archive and loads the unpacked extension.
 - The official npm registry reports `0.2.6`. A GitHub release does not publish

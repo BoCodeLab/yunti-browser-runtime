@@ -1,6 +1,6 @@
 # Yunti 1.1.0 源码能力与升级说明
 
-本文件描述当前 1.1.0 源码相对已发布 v0.2.9 的变化。**本次仅同步 GitHub 源码，不发布 npm / GitHub Release**；工具从 54 个增加到 79 个，其中 18 个属于原 1.0 功能，7 个用于[真人示范录制](HUMAN_TRACE.md)。原有工具名保留，新增能力以工具 schema 为准。
+本文件描述 1.1.0 相对已发布 v0.2.9 的变化。1.1.0 已创建 [GitHub Release](https://github.com/BoCodeLab/yunti-browser-runtime/releases/tag/v1.1.0)；npm `latest` 仍为 0.2.6，本次不发布 npm。工具从 54 个增加到 79 个，其中 18 个属于原 1.0 功能，7 个用于[真人示范录制](HUMAN_TRACE.md)。原有工具名保留，新增能力以工具 schema 为准。
 
 ## 1. 多 Agent 安全底座（A）
 
