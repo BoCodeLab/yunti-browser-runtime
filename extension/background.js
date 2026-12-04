@@ -10,6 +10,10 @@ const BRIDGE_RECOVERY_ALARM_NAME = "yunti_bridge_recovery"
 const FAST_RECOVERY_DELAYS_MS = [1000, 3000, 8000, 15000, 30000]
 
 const sessionManager = createSessionManager()
+// A restarted MV3 worker has no in-memory tool state. Report any persisted
+// in-flight request as uncertain before the controller registers again, so the
+// caller gets a structured failure instead of a bare bridge timeout.
+void sessionManager.recoverInterruptedTools().catch(() => null)
 const videoRecorder = createVideoRecorder()
 const {
   forwardConsoleEvent,

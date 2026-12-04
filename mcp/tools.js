@@ -1743,6 +1743,7 @@ export function toolUsageHints(args = {}) {
       ],
       commonMistakes: [
         "Do not read page content straight after a navigation without naming a stage, and do not treat the immediate return as proof the new page is ready.",
+        "Do not invent an action such as goto or navigate. Omit action for a URL navigation, or pass exactly url, reload, back or forward; the action is validated before the page is touched.",
         "Do not use network idleness as a stand-in for the business page being ready; observe the page for its own signal instead.",
       ],
     },

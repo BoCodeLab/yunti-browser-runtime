@@ -33,6 +33,12 @@ const PACKAGE_VERSION = readJsonFile(resolve(dirname(fileURLToPath(import.meta.u
 const EXTENSION_VERSION =
   readJsonFile(resolve(dirname(fileURLToPath(import.meta.url)), "..", "extension", "manifest.json")).version || ""
 const MAX_JSON_BYTES = 2 * 1024 * 1024
+// Tool results are not control messages: screenshots, long screenshots and
+// chunked evaluate output legitimately exceed 2MB. Keep the small limit for
+// every other endpoint, but let a result reach the bridge so submitResult can
+// stash oversized text and return a chunk handle instead of timing out.
+// 32MB covers the 8M-character handoff bound even when the text is UTF-8.
+const MAX_EXTENSION_RESULT_BYTES = 32 * 1024 * 1024
 const SESSION_CLEANUP_INTERVAL_MS = Number(
   process.env.YUNTI_BROWSER_SESSION_CLEANUP_INTERVAL_MS || 15_000
 )
@@ -183,15 +189,19 @@ function limitedHealth(authRequired) {
   }
 }
 
-function readJson(req) {
+function readJson(req, maxBytes = MAX_JSON_BYTES) {
   return new Promise((resolve, reject) => {
     let total = 0
+    let rejected = false
     const chunks = []
     req.on("data", (chunk) => {
+      if (rejected) return
       total += chunk.length
-      if (total > MAX_JSON_BYTES) {
-        reject(new Error("request body too large"))
-        req.destroy()
+      if (total > maxBytes) {
+        rejected = true
+        const error = new Error(`request body too large; limit is ${maxBytes} bytes`)
+        error.code = "YUNTI_BODY_TOO_LARGE"
+        reject(error)
         return
       }
       chunks.push(chunk)
@@ -387,7 +397,7 @@ export async function startBridgeServer({
       }
 
       if (req.method === "POST" && url.pathname === "/extension/result") {
-        const body = await readJson(req)
+        const body = await readJson(req, MAX_EXTENSION_RESULT_BYTES)
         const outcome = hub.submitResult(body)
         sendJson(req, res, outcome.accepted ? 200 : 404, outcome, { allowOrigins })
         return
@@ -441,6 +451,14 @@ export async function startBridgeServer({
 
       sendJson(req, res, 404, { error: "not found" }, { allowOrigins })
     } catch (error) {
+      if (error?.code === "YUNTI_BODY_TOO_LARGE") {
+        sendJson(req, res, 413, {
+          ok: false,
+          code: error.code,
+          error: error.message,
+        }, { allowOrigins })
+        return
+      }
       const failure = classifyToolFailure(error, error?.tool || "")
       sendJson(req, res, failure.code === "YUNTI_PARAMETER_INVALID" ? 400 : 500, {
         ok: false,

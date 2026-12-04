@@ -157,6 +157,26 @@ The directory contains:
 be copied into `docs/PROJECT_STATUS.md`, while the raw local artifacts remain
 available for detailed investigation.
 
+## 1.1.0 Baseline (2026-12-04)
+
+Qualifying 15-minute run in `.artifacts/soak/2026-12-04T09-03-34-742Z/`:
+
+- elapsed: 900.391 seconds
+- cycles: 619
+- calls: 17,181 successful out of 17,181
+- tool coverage: 79/79
+- stale-route recoveries: 619
+- child tabs created and closed: 207
+- CDP detach/reattach recoveries: 155
+- accepted guarded writes: 619
+- duplicate write attempts: 0
+- call latency p50/p95/p99/max: 11/309/431/1463 ms
+- calls over one second: 7
+
+The console coverage step enables `Runtime` and `Log` through
+`yunti_cdp_send_command`; the published tool surface has no separate
+enable-console tool.
+
 ## 0.2.5 Baseline
 
 The qualifying run completed on 2026-07-22 in

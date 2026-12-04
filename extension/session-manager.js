@@ -15,6 +15,16 @@ import { createOperationDiagnostics, DIAGNOSTICS_VERSION } from "./operation-dia
 const DEFAULT_CONTENT_SCRIPT_PROBE_TIMEOUT_MS = 1500
 const DEFAULT_CONTENT_SCRIPT_INJECTION_TIMEOUT_MS = 3000
 const DEFAULT_CONTROLLER_TOOL_TIMEOUT_MS = 25_000
+// MV3 service workers are terminated after 30s without an extension API call.
+// Keep the worker alive while a tool is executing; if Chrome still terminates
+// it, the persisted in-flight record lets the next worker answer the bridge.
+const DEFAULT_SW_KEEPALIVE_INTERVAL_MS = 20_000
+const INFLIGHT_TOOLS_STORAGE_KEY = "yuntiInflightTools"
+// new_page waits up to 10s for the new tab's content runtime, after Chrome has
+// already spent time creating the tab and injecting scripts. Keep its watchdog
+// above that internal wait so a slow page reports ready:false instead of being
+// killed by the generic 12s watchdog.
+const NEW_PAGE_TOOL_WATCHDOG_MS = 20_000
 const DEFAULT_CONTROLLER_POLL_STALL_TIMEOUT_MS = 45_000
 // Re-register the controller on every Nth poll instead of every poll. Each
 // registration costs a chrome.tabs.query + a bridge round trip + a hub session
@@ -36,6 +46,10 @@ export function createSessionManager(options = {}) {
   const controllerToolTimeoutMs = normalizeTimeout(
     options.controllerToolTimeoutMs,
     DEFAULT_CONTROLLER_TOOL_TIMEOUT_MS
+  )
+  const swKeepaliveIntervalMs = normalizeTimeout(
+    options.swKeepaliveIntervalMs,
+    DEFAULT_SW_KEEPALIVE_INTERVAL_MS
   )
   const controllerPollStallTimeoutMs = normalizeTimeout(
     options.controllerPollStallTimeoutMs,
@@ -87,6 +101,7 @@ export function createSessionManager(options = {}) {
   let toolRequestHandler = null
   let captureDiagnosticsProvider = null
   let stopped = false
+  let swKeepaliveTimer = null
 
   function getPlatformMatches() {
     return cachedPlatformMatches
@@ -108,6 +123,106 @@ export function createSessionManager(options = {}) {
 
   function setToolRequestHandler(handler) {
     toolRequestHandler = typeof handler === "function" ? handler : null
+  }
+
+  // In-flight tool bookkeeping lives in session storage so a restarted MV3
+  // service worker can answer the bridge with a structured failure instead of
+  // leaving the caller to wait out its full timeout.
+  function inflightStorageArea() {
+    return chrome.storage?.session || null
+  }
+
+  async function readInflightTools() {
+    const area = inflightStorageArea()
+    if (!area?.get) return {}
+    const stored = await area.get([INFLIGHT_TOOLS_STORAGE_KEY])
+    const value = stored?.[INFLIGHT_TOOLS_STORAGE_KEY]
+    return value && typeof value === "object" && !Array.isArray(value) ? value : {}
+  }
+
+  async function writeInflightTools(map) {
+    const area = inflightStorageArea()
+    if (!area?.set) return
+    await area.set({ [INFLIGHT_TOOLS_STORAGE_KEY]: map })
+  }
+
+  // Persist and clear can race when several tabs execute concurrently. Serialize
+  // read-modify-write mutations so one tool's entry cannot be lost by another.
+  let inflightMutation = Promise.resolve()
+  function mutateInflightTools(mutator) {
+    const run = inflightMutation.then(async () => {
+      const map = await readInflightTools()
+      mutator(map)
+      await writeInflightTools(map)
+    })
+    inflightMutation = run.catch(() => {})
+    return run.catch(() => {})
+  }
+
+  async function persistInflightTool(session, event) {
+    await mutateInflightTools((map) => {
+      map[String(event.id)] = {
+        requestId: String(event.id),
+        tool: String(event.tool || "unknown"),
+        browserSessionId: String(session.browserSessionId || ""),
+        queuedAt: new Date().toISOString(),
+      }
+    })
+  }
+
+  async function clearInflightTool(requestId) {
+    await mutateInflightTools((map) => {
+      delete map[String(requestId)]
+    })
+  }
+
+  async function recoverInterruptedTools() {
+    await inflightMutation.catch(() => {})
+    const map = await readInflightTools().catch(() => ({}))
+    const entries = Object.values(map).filter((entry) => entry && entry.requestId)
+    if (!entries.length) return { recovered: 0 }
+    // Clear before posting so a second recovery pass cannot duplicate results.
+    await writeInflightTools({}).catch(() => {})
+    for (const entry of entries) {
+      const message =
+        `EXTENSION_RESTARTED_DURING_TOOL: the extension service worker restarted while ${entry.tool || "a browser tool"} was executing. ` +
+        "The browser may or may not have applied it; verify page state before retrying."
+      await postBridge("/extension/result", {
+        browserSessionId: entry.browserSessionId,
+        requestId: entry.requestId,
+        ok: false,
+        error: message,
+        failure: {
+          code: "EXTENSION_RESTARTED_DURING_TOOL",
+          retryable: false,
+          retryBudget: 0,
+          resultUncertain: true,
+          recoveryAction: "verify_state_before_retry",
+          action: entry.tool,
+          diagnostics: { phase: "service-worker-restart", startedAt: entry.queuedAt },
+        },
+      }).catch(() => {})
+    }
+    return { recovered: entries.length }
+  }
+
+  // Best-effort MV3 keepalive: an extension API call resets the service worker
+  // idle timer. The persisted in-flight record is the correctness fallback if
+  // Chrome terminates the worker anyway.
+  function updateServiceWorkerKeepalive() {
+    const active = activeToolOperations.size > 0
+    if (active && !swKeepaliveTimer && typeof chrome.runtime?.getPlatformInfo === "function") {
+      swKeepaliveTimer = setInterval(() => {
+        try {
+          const pending = chrome.runtime.getPlatformInfo()
+          if (pending?.catch) pending.catch(() => {})
+        } catch {}
+      }, swKeepaliveIntervalMs)
+      swKeepaliveTimer.unref?.()
+    } else if (!active && swKeepaliveTimer) {
+      clearInterval(swKeepaliveTimer)
+      swKeepaliveTimer = null
+    }
   }
 
   async function forgetTab(tabId, reason = "tab_removed") {
@@ -423,25 +538,31 @@ export function createSessionManager(options = {}) {
     const tabTail = tabToolQueues.get(queueKey)
     const queuedAt = Date.now()
     const operation = new AbortController()
+    const persistence = persistInflightTool(session, event)
     let executionStarted = false, queueExpired = false
     let executionStartedAt = 0, effectiveTimeoutMs = 0, diagnostic = null
-    const publishFailure = async (error, phase) => !stopped && postBridge("/extension/result", {
-      browserSessionId: session.browserSessionId, requestId: event.id, ok: false,
-      error: error?.message || String(error),
-      failure: {
-        code: phase === "queue" ? error.code || "YUNTI_TOOL_QUEUE_TIMEOUT" : "EXTENSION_TOOL_TIMEOUT",
-        retryable: phase === "queue", retryBudget: phase === "queue" ? 1 : 0,
-        resultUncertain: phase !== "queue",
-        recoveryAction: phase === "queue" ? "retry_once_after_lane_is_ready" : "verify_state_before_retry",
-        diagnostics: {
-          ...diagnostic?.snapshot(),
-          operationId: event.id, phase,
-          queuedMs: (executionStartedAt || Date.now()) - queuedAt,
-          executedMs: executionStartedAt ? Date.now() - executionStartedAt : 0,
-          effectiveTimeoutMs, mayStillBeRunning: phase !== "queue",
+    const publishFailure = async (error, phase) => {
+      const posted = !stopped && postBridge("/extension/result", {
+        browserSessionId: session.browserSessionId, requestId: event.id, ok: false,
+        error: error?.message || String(error),
+        failure: {
+          code: phase === "queue" ? error.code || "YUNTI_TOOL_QUEUE_TIMEOUT" : "EXTENSION_TOOL_TIMEOUT",
+          retryable: phase === "queue", retryBudget: phase === "queue" ? 1 : 0,
+          resultUncertain: phase !== "queue",
+          recoveryAction: phase === "queue" ? "retry_once_after_lane_is_ready" : "verify_state_before_retry",
+          diagnostics: {
+            ...diagnostic?.snapshot(),
+            operationId: event.id, phase,
+            queuedMs: (executionStartedAt || Date.now()) - queuedAt,
+            executedMs: executionStartedAt ? Date.now() - executionStartedAt : 0,
+            effectiveTimeoutMs, mayStillBeRunning: phase !== "queue",
+          },
         },
-      },
-    }).catch(() => {})
+      }).catch(() => {})
+      await persistence.catch(() => {})
+      await clearInflightTool(event.id)
+      return posted
+    }
     const queueTimer = setTimeout(() => {
       if (!executionStarted && !stopped) {
         queueExpired = true
@@ -468,7 +589,11 @@ export function createSessionManager(options = {}) {
     }
     const next = startAfter.then(async () => {
       clearTimeout(queueTimer)
-      if (stopped || queueExpired) return
+      if (stopped || queueExpired) {
+        await persistence.catch(() => {})
+        void clearInflightTool(event.id)
+        return
+      }
       try {
         if (Number.isFinite(Number(event.deadlineAt)) && Number(event.deadlineAt) <= Date.now()) {
           throw new Error(`Browser tool request timed out before execution: ${event.tool || "unknown"}`)
@@ -494,13 +619,20 @@ export function createSessionManager(options = {}) {
             ? 20_000
             : 0
         const budgetMs = Math.min(Math.max(controllerToolTimeoutMs, declaredMs + 2000), remainingMs)
+        await persistence
         executionStarted = true
         executionStartedAt = Date.now()
         if (event.tool === "yunti_observe_page") {
           diagnostic = operationDiagnostics.begin(event.id, Number(event.route?.tabId))
         }
-        effectiveTimeoutMs = Math.min(budgetMs, Math.max(controllerToolWatchdogMs, declaredMs ? declaredMs + 1000 : 0))
+        const toolSpecificWatchdogMs =
+          event.tool === "yunti_new_page" ? NEW_PAGE_TOOL_WATCHDOG_MS : 0
+        effectiveTimeoutMs = Math.min(
+          budgetMs,
+          Math.max(controllerToolWatchdogMs, declaredMs ? declaredMs + 1000 : 0, toolSpecificWatchdogMs)
+        )
         activeToolOperations.add(operation)
+        updateServiceWorkerKeepalive()
         // The one-shot watchdog bounds how long this request holds the lane,
         // even when the underlying page operation never settles. Resolution is
         // signalled here so the queue can drain; the abandoned operation is
@@ -517,6 +649,8 @@ export function createSessionManager(options = {}) {
       } finally {
         diagnostic?.close()
         activeToolOperations.delete(operation)
+        updateServiceWorkerKeepalive()
+        void clearInflightTool(event.id)
       }
     })
     if (queueKey === "exclusive") {
@@ -1019,6 +1153,10 @@ export function createSessionManager(options = {}) {
 
   function stop() {
     for (const operation of activeToolOperations) operation.abort()
+    if (swKeepaliveTimer) {
+      clearInterval(swKeepaliveTimer)
+      swKeepaliveTimer = null
+    }
     operationDiagnostics.clear()
     stopped = true
     controllerPoller?.abort()
@@ -1043,6 +1181,7 @@ export function createSessionManager(options = {}) {
     handleMessage,
     pageHandleFor,
     postBridge,
+    recoverInterruptedTools,
     registerBrowserController,
     setCaptureDiagnosticsProvider,
     setToolRequestHandler,

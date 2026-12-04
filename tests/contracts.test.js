@@ -20,6 +20,19 @@ test("tool arguments reject unknown budgets and invalid nested fields", () => {
   assert.doesNotThrow(() => validateToolArguments("yunti_cdp_send_command", { method: "Runtime.evaluate", params: { expression: "1", returnByValue: true } }))
 })
 
+test("enum validation reports the received value and keeps the action default usable", () => {
+  assert.throws(
+    () => validateToolArguments("yunti_navigate_page", { action: "goto", url: "https://example.test/" }),
+    (error) => {
+      assert.match(error.message, /must be one of url, reload, back, forward/)
+      assert.match(error.message, /received "goto"/)
+      assert.equal(error.structuredFailure.code, "YUNTI_PARAMETER_INVALID")
+      return true
+    }
+  )
+  assert.doesNotThrow(() => validateToolArguments("yunti_navigate_page", { url: "https://example.test/" }))
+})
+
 test("action failures, wait misses and network event failures have distinct status", () => {
   const action = toolOk({ action: "fill", ok: false, code: "TARGET_OBSCURED" })
   assert.equal(action.isError, true)

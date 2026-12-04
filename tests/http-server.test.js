@@ -120,6 +120,54 @@ test("a tool call routes through poll and resolves through /extension/result", a
   })
 })
 
+test("a tool result above the generic body limit is accepted on /extension/result", async () => {
+  await withBridge(async ({ bridge, request }) => {
+    await request("/sessions/register", { method: "POST", body: controllerSession() })
+
+    const call = bridge.hub.callTool(
+      "yunti_observe_page",
+      { userId: "local", browserSessionId: "yunti-browser-test", tabId: 101 },
+      5_000
+    )
+    const polled = await pollOnce(request)
+    const oversizedText = "x".repeat(2_200_000)
+    const submitted = await request("/extension/result", {
+      method: "POST",
+      body: {
+        browserSessionId: "yunti-browser-test",
+        requestId: polled.json.id,
+        ok: true,
+        result: {
+          truncated: true,
+          totalChars: oversizedText.length,
+          oversizedText,
+        },
+      },
+    })
+
+    assert.equal(submitted.status, 200)
+    assert.equal(submitted.json.accepted, true)
+    const resolved = await call
+    assert.match(resolved.resultId, /^res-/)
+    assert.equal(resolved.resultChars, oversizedText.length)
+    assert.equal(resolved.oversizedText, undefined)
+  })
+})
+
+test("other bridge POST endpoints keep the 2MB body limit", async () => {
+  await withBridge(async ({ request }) => {
+    const submitted = await request("/extension/network-event", {
+      method: "POST",
+      body: {
+        browserSessionId: "yunti-browser-test",
+        event: { body: "x".repeat(2_200_000) },
+      },
+    })
+    assert.equal(submitted.status, 413)
+    assert.equal(submitted.json.code, "YUNTI_BODY_TOO_LARGE")
+  })
+})
+
 test("/extension/result rejects a stale requestId and a transport mismatch", async () => {
   await withBridge(async ({ bridge, request }) => {
     await request("/sessions/register", { method: "POST", body: controllerSession() })

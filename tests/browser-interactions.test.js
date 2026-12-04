@@ -246,6 +246,22 @@ test("browser interaction semantics", { skip: runE2e ? false : "set YUNTI_E2E=1 
       assert.equal(error.diagnostics.exceptionType, "ReferenceError")
     })
 
+    await t.test("a never-settling awaited Promise names the cause instead of a frozen page", async () => {
+      const startedAt = Date.now()
+      const failure = await callTool("yunti_evaluate_script", {
+        browserSessionId: session,
+        expression: "new Promise(() => {})",
+        awaitPromise: true,
+        timeoutMs: 800,
+      }, true)
+      const elapsed = Date.now() - startedAt
+      assert.equal(failure.code, "YUNTI_CDP_TIMEOUT")
+      assert.equal(failure.resultUncertain, true)
+      assert.equal(failure.recoveryAction, "fix_script_and_verify_state_before_retry")
+      assert.equal(failure.diagnostics?.suspectedCause, "await_promise_pending")
+      assert.ok(elapsed < 5000, `expected a bounded timeout, took ${elapsed}ms`)
+    })
+
     await t.test("a legal long wait is not cut off by the generic twelve-second watchdog", async () => {
       await evaluate(session, "setTimeout(() => { document.body.dataset.longWaitReady = 'true' }, 13000); 'scheduled'")
       const startedAt = Date.now()

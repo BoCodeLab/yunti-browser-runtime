@@ -18,6 +18,8 @@ function installChromeMock(options = {}) {
   const styles = []
   const requests = []
   const stored = { ...(options.storage || {}) }
+  const session = { ...(options.sessionStorage || {}) }
+  let platformInfoCalls = 0
   const reachableTabs = new Set(options.reachableTabs || [])
   const hangingTabs = new Set(options.hangingTabs || [])
   const pollEvents = [...(options.pollEvents || [])]
@@ -56,6 +58,10 @@ function installChromeMock(options = {}) {
   globalThis.chrome = {
     runtime: {
       getManifest: () => ({ version: "0.2.4" }),
+      getPlatformInfo: async () => {
+        platformInfoCalls += 1
+        return { os: "win" }
+      },
     },
     storage: {
       local: {
@@ -69,6 +75,23 @@ function installChromeMock(options = {}) {
         }),
         set: async (patch) => {
           Object.assign(stored, patch)
+        },
+      },
+      session: {
+        get: async (keys) => {
+          if (keys == null) return { ...session }
+          const list = Array.isArray(keys) ? keys : [keys]
+          const out = {}
+          for (const key of list) {
+            if (Object.prototype.hasOwnProperty.call(session, key)) out[key] = session[key]
+          }
+          return out
+        },
+        set: async (patch) => {
+          Object.assign(session, patch)
+        },
+        remove: async (keys) => {
+          for (const key of Array.isArray(keys) ? keys : [keys]) delete session[key]
         },
       },
     },
@@ -120,9 +143,11 @@ function installChromeMock(options = {}) {
     messages,
     requests,
     scripts,
+    session,
     stored,
     styles,
     updatedTabs,
+    platformInfoCalls: () => platformInfoCalls,
     restore() {
       for (const manager of testManagers) manager.stop()
       testManagers.clear()
@@ -269,7 +294,7 @@ test("controller polling continues while a browser tool is still executing", asy
     const manager = createSessionManager({ controllerToolTimeoutMs: 10 })
     manager.setToolRequestHandler(() => new Promise(() => {}))
     await manager.registerBrowserController("edge_tool_hang")
-    await new Promise((resolve) => setTimeout(resolve, 25))
+    await new Promise((resolve) => setTimeout(resolve, 200))
 
     assert.ok(
       mock.requests.filter((request) => request.url.includes("/extension/poll")).length >= 2
@@ -279,6 +304,120 @@ test("controller polling continues while a browser tool is still executing", asy
     )
     assert.equal(timeoutResult?.body.ok, false)
     assert.match(timeoutResult?.body.error || "", /timed out inside the extension/)
+  } finally {
+    mock.restore()
+  }
+})
+
+test("yunti_new_page gets a watchdog that covers its internal registration wait", async () => {
+  const mock = installChromeMock({
+    pollEvents: [{ type: "tool_request", id: "new-page-slow", tool: "yunti_new_page" }],
+  })
+  try {
+    const manager = createSessionManager({
+      controllerToolTimeoutMs: 400,
+      controllerToolWatchdogMs: 100,
+    })
+    manager.setToolRequestHandler(async (_tabId, session, event) => {
+      await new Promise((resolve) => setTimeout(resolve, 250))
+      await fetch("http://127.0.0.1:48887/extension/result", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          browserSessionId: session.browserSessionId,
+          requestId: event.id,
+          ok: true,
+          result: { created: true, ready: false },
+        }),
+      })
+      return { created: true, ready: false }
+    })
+    await manager.registerBrowserController("new_page_watchdog")
+    await new Promise((resolve) => setTimeout(resolve, 600))
+
+    const results = mock.requests.filter((request) => request.url.endsWith("/extension/result"))
+    assert.equal(results.length, 1)
+    assert.equal(results[0].body.requestId, "new-page-slow")
+    assert.equal(results[0].body.ok, true)
+  } finally {
+    mock.restore()
+  }
+})
+
+test("a restarted service worker reports a persisted in-flight tool as uncertain", async () => {
+  const mock = installChromeMock({
+    sessionStorage: {
+      yuntiInflightTools: {
+        "restart-1": {
+          requestId: "restart-1",
+          tool: "yunti_evaluate_script",
+          browserSessionId: "yunti-page-restart",
+          queuedAt: "2026-12-04T08:00:00.000Z",
+        },
+      },
+    },
+  })
+  try {
+    const manager = createSessionManager()
+    const result = await manager.recoverInterruptedTools()
+    assert.equal(result.recovered, 1)
+    const posted = mock.requests.find((request) => request.url.endsWith("/extension/result"))
+    assert.equal(posted.body.requestId, "restart-1")
+    assert.equal(posted.body.ok, false)
+    assert.equal(posted.body.failure.code, "EXTENSION_RESTARTED_DURING_TOOL")
+    assert.equal(posted.body.failure.resultUncertain, true)
+    assert.deepEqual(mock.session.yuntiInflightTools, {})
+  } finally {
+    mock.restore()
+  }
+})
+
+test("an executing tool stays persisted until its result settles", async () => {
+  let release
+  const mock = installChromeMock({
+    pollEvents: [{ type: "tool_request", id: "inflight-1", tool: "yunti_evaluate_script", route: { tabId: 1 } }],
+  })
+  try {
+    const manager = createSessionManager()
+    manager.setToolRequestHandler(async () => {
+      await new Promise((resolve) => {
+        release = resolve
+      })
+      return { value: 1 }
+    })
+    await manager.registerBrowserController("inflight")
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    assert.equal(mock.session.yuntiInflightTools?.["inflight-1"]?.tool, "yunti_evaluate_script")
+    release()
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    assert.equal(mock.session.yuntiInflightTools?.["inflight-1"], undefined)
+  } finally {
+    mock.restore()
+  }
+})
+
+test("an executing tool keeps the service worker awake and stops when idle", async () => {
+  let release
+  const mock = installChromeMock({
+    pollEvents: [{ type: "tool_request", id: "keepalive-1", tool: "yunti_evaluate_script", route: { tabId: 1 } }],
+  })
+  try {
+    const manager = createSessionManager({ swKeepaliveIntervalMs: 20 })
+    manager.setToolRequestHandler(async () => {
+      await new Promise((resolve) => {
+        release = resolve
+      })
+      return { value: 1 }
+    })
+    await manager.registerBrowserController("keepalive")
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    const during = mock.platformInfoCalls()
+    assert.ok(during >= 1, `expected keepalive calls while executing, got ${during}`)
+    release()
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    const afterStop = mock.platformInfoCalls()
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    assert.equal(mock.platformInfoCalls(), afterStop)
   } finally {
     mock.restore()
   }

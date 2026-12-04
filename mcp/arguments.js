@@ -14,7 +14,10 @@ export function validateToolArguments(tool, args) {
   function validate(value, rule, location) {
     const type = Array.isArray(value) ? "array" : value === null ? "null" : typeof value
     if (rule.type && !(rule.type === type || rule.type === "integer" && Number.isInteger(value))) fail(`${location} must be ${rule.type}`)
-    if (rule.enum && !rule.enum.includes(value)) fail(`${location} must be one of ${rule.enum.join(", ")}`)
+    if (rule.enum && !rule.enum.includes(value)) {
+      const received = value === undefined ? "undefined" : String(JSON.stringify(value))
+      fail(`${location} must be one of ${rule.enum.join(", ")}; received ${received.slice(0, 120)}`)
+    }
     if (typeof value === "number" && (!Number.isFinite(value) || value < (rule.minimum ?? -Infinity) || value > (rule.maximum ?? Infinity))) fail(`${location} is outside its declared range`)
     if (type === "object") {
       for (const key of rule.required || []) if (value[key] === undefined) fail(`${location}.${key} is required`)

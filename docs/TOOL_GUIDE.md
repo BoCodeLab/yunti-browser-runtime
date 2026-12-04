@@ -20,6 +20,26 @@
 - `yunti_evaluate_script.timeoutMs` is the CDP execution budget (250–60000 ms,
   default 10000); `awaitPromise:true` is required for completed async results.
   The transport includes bounded overhead. Timeouts cannot undo side effects.
+- A tool result is delivered on its own larger channel than control messages.
+  If the bridge still rejects it (for example a result above 32MB), the call
+  fails with `RESULT_DELIVERY_FAILED`, `resultUncertain: true` and
+  `recoveryAction: "verify_state_before_retry"` instead of waiting out the tool
+  timeout. Verify page state before repeating a write.
+- If `awaitPromise:true` waits on a promise that never settles, Runtime.evaluate
+  holds the whole `timeoutMs` budget and reports `YUNTI_CDP_TIMEOUT`. That is not
+  proof the page is frozen: a side-effect-free liveness probe runs first. A probe
+  timeout fails before the expression is sent (`resultUncertain:false`,
+  `diagnostics.suspectedCause: "page_unresponsive"`); a probe success followed by
+  a timeout reports `await_promise_pending` (or `evaluate_no_response`) and
+  `recoveryAction: "fix_script_and_verify_state_before_retry"`. Prefer
+  `yunti_wait_for` or a promise with its own timeout when the condition may never
+  be met.
+- If an MV3 service worker restarts while a tool is executing, the next worker
+  answers with `EXTENSION_RESTARTED_DURING_TOOL`, `resultUncertain:true` and
+  `recoveryAction: "verify_state_before_retry"` instead of leaving the caller to
+  wait out the bridge timeout.
+- `yunti_navigate_page` accepts `url|reload|back|forward`; omit `action` for a
+  URL navigation. Enum validation errors echo the received value.
 - `maxLength` counts UTF-16 string units, and zero means zero content. Oversized
   objects/arrays return `value:null` and `truncated:true`, with total/returned
   sizes and a hint to request a smaller slice. JSON is never cut into a prefix

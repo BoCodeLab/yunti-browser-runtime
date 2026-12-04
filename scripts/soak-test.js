@@ -253,6 +253,15 @@ async function runFullToolCoverage(runtime) {
   await call(runtime, "yunti_get_network_log", { browserSessionId: session(), limit: 50 })
   await call(runtime, "yunti_clear_network_requests", { browserSessionId: session() })
 
+  // CDP only emits Runtime.consoleAPICalled / Log.entryAdded after the matching
+  // domain is enabled. The published tool surface has no separate enable tool,
+  // so a user enables them through the same CDP command this soak uses.
+  await call(runtime, "yunti_cdp_send_command", {
+    browserSessionId: session(), method: "Runtime.enable", params: {},
+  })
+  await call(runtime, "yunti_cdp_send_command", {
+    browserSessionId: session(), method: "Log.enable", params: {},
+  })
   await call(runtime, "yunti_cdp_send_command", {
     browserSessionId: session(), method: "Runtime.evaluate",
     params: { expression: `console.log('YUNTI_SOAK_CDP coverage'); document.title`, returnByValue: true },

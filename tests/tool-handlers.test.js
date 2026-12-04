@@ -58,6 +58,74 @@ test("downloads can be filtered by state, and an unknown state is rejected", asy
   }
 })
 
+test("a page that fails the liveness probe is reported before the expression is sent", async () => {
+  const harness = createDispatcherHarness({ livenessProbe: "timeout" })
+  try {
+    await harness.dispatcher.executeToolRequest(123, { browserSessionId: "page", tabId: 123 }, {
+      id: "frozen", tool: "yunti_evaluate_script", arguments: { expression: "1+1" },
+    })
+    const failure = harness.posted.at(-1)
+    assert.equal(failure.ok, false)
+    assert.equal(failure.failure.code, "YUNTI_CDP_TIMEOUT")
+    assert.equal(failure.failure.resultUncertain, false)
+    assert.equal(failure.failure.recoveryAction, "verify_page_state_then_retry")
+    assert.equal(failure.failure.diagnostics.suspectedCause, "page_unresponsive")
+    assert.equal(
+      harness.cdpCommands.filter((command) => command.method === "Runtime.evaluate").length,
+      1,
+      "the requested expression must not be sent after a failed liveness probe"
+    )
+  } finally {
+    harness.restore()
+  }
+})
+
+test("a timeout after a successful liveness probe names the likely cause", async () => {
+  const harness = createDispatcherHarness({ evaluateTimeout: true })
+  try {
+    const session = { browserSessionId: "page", tabId: 123 }
+    await harness.dispatcher.executeToolRequest(123, session, {
+      id: "pending", tool: "yunti_evaluate_script", arguments: { expression: "new Promise(() => {})", awaitPromise: true },
+    })
+    const pending = harness.posted.at(-1)
+    assert.equal(pending.failure.code, "YUNTI_CDP_TIMEOUT")
+    assert.equal(pending.failure.resultUncertain, true)
+    assert.equal(pending.failure.recoveryAction, "fix_script_and_verify_state_before_retry")
+    assert.equal(pending.failure.diagnostics.suspectedCause, "await_promise_pending")
+    assert.match(pending.error, /may never settle/)
+
+    await harness.dispatcher.executeToolRequest(123, session, {
+      id: "blocking", tool: "yunti_evaluate_script", arguments: { expression: "while (true) {}" },
+    })
+    const blocking = harness.posted.at(-1)
+    assert.equal(blocking.failure.diagnostics.suspectedCause, "evaluate_no_response")
+  } finally {
+    harness.restore()
+  }
+})
+
+test("a rejected result POST is reported as RESULT_DELIVERY_FAILED instead of being swallowed", async () => {
+  const harness = createDispatcherHarness({ downloads: [], failFirstResultPost: true })
+  try {
+    await harness.dispatcher.executeToolRequest(123, { browserSessionId: "page", tabId: 123 }, {
+      id: "delivery",
+      tool: "yunti_list_downloads",
+      arguments: {},
+    })
+
+    assert.equal(harness.posted.length, 1)
+    const failure = harness.posted[0]
+    assert.equal(failure.requestId, "delivery")
+    assert.equal(failure.ok, false)
+    assert.match(failure.error, /RESULT_DELIVERY_FAILED/)
+    assert.equal(failure.failure.code, "RESULT_DELIVERY_FAILED")
+    assert.equal(failure.failure.resultUncertain, true)
+    assert.equal(failure.failure.action, "yunti_list_downloads")
+  } finally {
+    harness.restore()
+  }
+})
+
 // Navigation is issued and acknowledged before the new document exists. Naming
 // a stage must therefore wait for a real document change, and must not be
 // satisfied by the outgoing page's readyState.
@@ -293,6 +361,7 @@ test("a non-awaited promise is marked pending and exception credentials are reda
 
 function createDispatcherHarness(options = {}) {
 const posted = []
+let resultPosts = 0
 const sentMessages = []
 const cdpCommands = []
 const cdpDispatches = []
@@ -409,6 +478,10 @@ const cdpResponses = options.cdpResponses ? [...options.cdpResponses] : null
   const dispatcher = createToolDispatcher({
     sessionsByTab,
     postBridge: async (_path, body) => {
+      if (_path === "/extension/result" && options.failFirstResultPost) {
+        resultPosts += 1
+        if (resultPosts === 1) throw new Error("bridge HTTP 413")
+      }
       posted.push(body)
     },
     ensureTabRegistered: async (tabId) => {
@@ -425,6 +498,19 @@ const cdpResponses = options.cdpResponses ? [...options.cdpResponses] : null
         if (method === "DOM.resolveNode") return { object: { objectId: "fixture-node" } }
         if (method === "Runtime.callFunctionOn") return { result: { value: { ok: true } } }
         if (method === "Runtime.releaseObject") return {}
+        if (method === "Runtime.evaluate" && params?.expression === "void 0" && params?.returnByValue === true) {
+          if (options.livenessProbe === "timeout") {
+            const error = new Error("YUNTI_CDP_TIMEOUT Runtime.evaluate did not answer within 250ms on tab 123")
+            error.code = "YUNTI_CDP_TIMEOUT"
+            throw error
+          }
+          return { result: { type: "undefined" } }
+        }
+        if (method === "Runtime.evaluate" && options.evaluateTimeout) {
+          const error = new Error("YUNTI_CDP_TIMEOUT Runtime.evaluate did not answer within 10000ms on tab 123")
+          error.code = "YUNTI_CDP_TIMEOUT"
+          throw error
+        }
         if (cdpResponses) {
           return cdpResponses.shift() || {}
         }

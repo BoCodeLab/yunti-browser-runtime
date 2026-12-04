@@ -6,6 +6,12 @@ import {
 import { tableToMatrix, tablesToCsv, summarizeTables } from "./table-extract.js"
 import { planRangePath, normalizeWheelDelta, normalizePoint } from "./input-primitives.js"
 
+// Before running a caller expression, evaluate a side-effect-free probe. It
+// tells a frozen renderer (probe does not answer; the expression was never
+// sent) apart from a renderer that is alive but whose awaited Promise never
+// settles (probe answers; the expression times out).
+const CDP_LIVENESS_PROBE_EXPRESSION = "void 0"
+
 // Tools the browser controller answers without a page. This set must stay in
 // step with BROWSER_CONTROLLER_TOOLS in mcp/bridge-hub.js: a browser-level tool
 // missing here is routed like a page tool, and then fails on whatever tab
@@ -540,14 +546,42 @@ export function createToolDispatcher({
       if (ok && result && typeof result === "object") result = { ...result, diagnostics }
       if (!ok) failure = { ...failure, diagnostics: { ...failure?.diagnostics, ...diagnostics } }
     }
-    await postBridge("/extension/result", {
+    const resultBody = {
       browserSessionId: transportSession.browserSessionId,
       requestId: event.id,
       ok,
       result,
       error,
       failure,
-    }).catch(() => {})
+    }
+    try {
+      await postBridge("/extension/result", resultBody)
+    } catch (deliveryError) {
+      // A result the bridge cannot accept (for example a body above its size
+      // limit) used to be swallowed here, so the caller waited out its whole
+      // tool budget and reported an uncertain timeout. Answer with a small,
+      // structured failure instead; the bridge keeps the pending request only
+      // until this second POST settles it.
+      if (!ok) return
+      const message =
+        `RESULT_DELIVERY_FAILED: the bridge rejected the tool result (${deliveryError?.message || String(deliveryError)}). ` +
+        "The tool may have executed; verify page state before retrying."
+      await postBridge("/extension/result", {
+        browserSessionId: transportSession.browserSessionId,
+        requestId: event.id,
+        ok: false,
+        error: message,
+        failure: {
+          code: "RESULT_DELIVERY_FAILED",
+          retryable: false,
+          retryBudget: 0,
+          resultUncertain: true,
+          recoveryAction: "verify_state_before_retry",
+          action: event.tool,
+          diagnostics: event.operationDiagnostics?.snapshot?.() || {},
+        },
+      }).catch(() => {})
+    }
   }
 
   // A thrown error used to collapse to a bare message, losing every machine
@@ -1716,13 +1750,15 @@ export function createToolDispatcher({
       : 10_000)
     const deadlineAt = Date.now() + operationTimeoutMs
     const startedAt = Date.now()
-    const cdpTimingsMs = { attach: 0, pageEnable: 0, runtimeEnable: 0, logEnable: 0, evaluate: 0, total: 0 }
+    const cdpTimingsMs = { attach: 0, pageEnable: 0, runtimeEnable: 0, logEnable: 0, livenessProbe: 0, evaluate: 0, total: 0 }
     let result
+    let evaluateDispatched = false
+    let evaluateBudgetMs = 0
     try {
       const attach = await ensureCdpAttached(tabId, "1.3", { domains: ["Page"], deadlineAt })
       cdpTimingsMs.attach = attach.timingsMs?.attach || 0
       cdpTimingsMs.pageEnable = attach.timingsMs?.domains?.Page || 0
-      const remainingMs = deadlineAt - Date.now()
+      let remainingMs = deadlineAt - Date.now()
       if (remainingMs < 250) {
         const error = new Error(`YUNTI_CDP_TIMEOUT Runtime.evaluate exceeded the CDP operation deadline on tab ${tabId}. retryable=false retryBudget=0 recoveryAction=verify_state_before_retry`)
         error.code = "YUNTI_CDP_TIMEOUT"
@@ -1733,7 +1769,59 @@ export function createToolDispatcher({
         }
         throw error
       }
+      // A renderer can accept a CDP connection but stop answering its main
+      // thread. Probe first: a timeout here means the requested expression was
+      // never sent, so the caller gets resultUncertain:false instead of a
+      // long wait ending in a generic timeout.
+      const livenessProbeMs = Math.min(1000, Math.max(250, Math.floor(remainingMs / 3)))
+      const probeStartedAt = Date.now()
+      try {
+        await chromeDebuggerSendCommand(
+          { tabId },
+          "Runtime.evaluate",
+          { expression: CDP_LIVENESS_PROBE_EXPRESSION, returnByValue: true },
+          { timeoutMs: livenessProbeMs }
+        )
+        cdpTimingsMs.livenessProbe = Date.now() - probeStartedAt
+      } catch (error) {
+        if (error?.code !== "YUNTI_CDP_TIMEOUT") throw error
+        const probeError = new Error(
+          `YUNTI_CDP_TIMEOUT Runtime.evaluate liveness probe did not answer within ${livenessProbeMs}ms on tab ${tabId}. ` +
+            "The renderer did not respond, so the requested expression was not sent. " +
+            "retryable=false retryBudget=0 recoveryAction=verify_page_state_then_retry"
+        )
+        probeError.code = "YUNTI_CDP_TIMEOUT"
+        probeError.structuredFailure = {
+          code: probeError.code,
+          retryable: false,
+          retryBudget: 0,
+          resultUncertain: false,
+          recoveryAction: "verify_page_state_then_retry",
+          diagnostics: {
+            phase: "evaluate-liveness",
+            method: "Runtime.evaluate",
+            tabId,
+            effectiveTimeoutMs: livenessProbeMs,
+            suspectedCause: "page_unresponsive",
+            livenessProbeMs: cdpTimingsMs.livenessProbe || 0,
+          },
+        }
+        throw probeError
+      }
+      remainingMs = deadlineAt - Date.now()
+      if (remainingMs < 250) {
+        const error = new Error(`YUNTI_CDP_TIMEOUT Runtime.evaluate exceeded the CDP operation deadline on tab ${tabId} after its liveness probe. retryable=false retryBudget=0 recoveryAction=verify_state_before_retry`)
+        error.code = "YUNTI_CDP_TIMEOUT"
+        error.structuredFailure = {
+          code: error.code, retryable: false, retryBudget: 0, resultUncertain: false,
+          recoveryAction: "verify_state_before_retry",
+          diagnostics: { phase: "evaluate", method: "Runtime.evaluate", tabId, effectiveTimeoutMs: operationTimeoutMs, livenessProbeMs: cdpTimingsMs.livenessProbe },
+        }
+        throw error
+      }
       const evaluateStartedAt = Date.now()
+      evaluateDispatched = true
+      evaluateBudgetMs = remainingMs
       result = await chromeDebuggerSendCommand(
         { tabId },
         "Runtime.evaluate",
@@ -1744,6 +1832,34 @@ export function createToolDispatcher({
       cdpTimingsMs.total = Date.now() - startedAt
     } catch (error) {
       cdpTimingsMs.total = Date.now() - startedAt
+      // The probe already proved the renderer was alive, so a timeout here is
+      // most often an awaited Promise that never settles (or a synchronous
+      // expression blocking the main thread), not a frozen page.
+      if (evaluateDispatched && error?.code === "YUNTI_CDP_TIMEOUT") {
+        const suspectedCause = awaitPromise ? "await_promise_pending" : "evaluate_no_response"
+        const diagnostics = error.structuredFailure?.diagnostics || {}
+        error.message =
+          `YUNTI_CDP_TIMEOUT Runtime.evaluate did not answer within its ${evaluateBudgetMs}ms budget on tab ${tabId}. ` +
+          `The page answered a liveness probe in ${cdpTimingsMs.livenessProbe}ms, so the renderer is running; ` +
+          (awaitPromise
+            ? "an awaited Promise may never settle. Bound the Promise or use yunti_wait_for. "
+            : "the expression may be blocking the main thread. ") +
+          "retryable=false retryBudget=0 recoveryAction=fix_script_and_verify_state_before_retry"
+        error.structuredFailure = {
+          ...(error.structuredFailure || { code: "YUNTI_CDP_TIMEOUT", retryable: false, retryBudget: 0 }),
+          resultUncertain: true,
+          recoveryAction: "fix_script_and_verify_state_before_retry",
+          diagnostics: {
+            ...diagnostics,
+            phase: "evaluate",
+            method: "Runtime.evaluate",
+            tabId,
+            effectiveTimeoutMs: evaluateBudgetMs,
+            suspectedCause,
+            livenessProbeMs: cdpTimingsMs.livenessProbe,
+          },
+        }
+      }
       error.diagnostics = { ...error.diagnostics, cdpTimingsMs }
       if (error.structuredFailure) {
         error.structuredFailure.diagnostics = { ...error.structuredFailure.diagnostics, cdpTimingsMs }

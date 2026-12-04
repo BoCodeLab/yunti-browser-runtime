@@ -1,5 +1,47 @@
 # Project Status
 
+## Result Transport and MV3 Reliability (2026-12-04, 1.1.0)
+
+A live session showed `yunti_evaluate_script` timing out after 30–35 seconds
+with `YUNTI_TOOL_TIMEOUT`, `yunti_new_page` dying on slow pages, and
+`YUNTI_CDP_TIMEOUT` after a 60-second await. Investigation reproduced the first
+as a transport failure: the extension posted an 8M-character result handoff to
+`/extension/result`, the bridge's global 2MB JSON limit rejected the body, and
+the extension swallowed the rejection, leaving the caller to wait out its
+budget.
+
+- `/extension/result` now accepts up to 32MB; every other POST endpoint keeps
+  the 2MB limit. Oversized bodies return 413 `YUNTI_BODY_TOO_LARGE` instead of
+  resetting the connection. A rejected result POST is reported as
+  `RESULT_DELIVERY_FAILED` (`resultUncertain:true`) instead of being swallowed.
+- `yunti_new_page` has a 20-second watchdog covering its internal 10-second
+  page-registration wait, still capped by the caller's budget.
+- `yunti_evaluate_script` runs a side-effect-free liveness probe before the
+  caller expression. A probe timeout reports `suspectedCause: page_unresponsive`
+  with `resultUncertain:false` and does not send the expression; a probe success
+  followed by a timeout reports `await_promise_pending` (or
+  `evaluate_no_response`) and
+  `recoveryAction:fix_script_and_verify_state_before_retry`.
+- Enum validation errors echo the received value, and the navigate hints name
+  the accepted actions.
+- MV3 long tools call a cheap extension API every 20 seconds while executing.
+  In-flight requests are persisted in `chrome.storage.session`; after a worker
+  restart the next worker reports `EXTENSION_RESTARTED_DURING_TOOL` with
+  `resultUncertain:true` instead of leaving the bridge to time out.
+- The soak runner enables `Runtime`/`Log` through `yunti_cdp_send_command`
+  before asserting console diagnostics; the published surface has no separate
+  enable-console tool.
+
+Validation: `npm test` passed 341 tests with 338 passing, 0 failing, and 3
+opt-in browser skips; `YUNTI_E2E=1 npm run test:interactions` passed 12/12 with
+0 skips (including a never-settling awaited Promise); `YUNTI_E2E=1 npm run
+test:e2e` passed 1/1; `npm run release:check` passed with npm package contents
+(115 files) and extension zip contents (26 files). The 15-minute soak completed
+in `.artifacts/soak/2026-12-04T09-03-34-742Z/`: 619 cycles, 17,181/17,181
+successful calls, 79/79 tool coverage, 619 stale-route recoveries, 619 accepted
+guarded writes, 0 duplicate write attempts, p50/p95/p99/max 11/309/431/1463 ms,
+7 calls over one second, all within the 500 ms p95 and 10 s max gates.
+
 ## Controller Liveness Hardening (2026-12-01, 1.1.0)
 
 A Codex session showed two `yunti_list_browser_targets` calls timing out at the
